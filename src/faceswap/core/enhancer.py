@@ -25,6 +25,7 @@ from faceswap.core.align import umeyama_similarity
 from faceswap.core.errors import ModelLoadError
 from faceswap.core.models import LazyModel, require_files
 from faceswap.core.swapper import COREML_OPTIONS, FloatArray, Frame, Matrix, Provider, paste_back
+from faceswap.core.system_info import ANY_APPLE_SILICON, TIER_MAX, TIER_PRO, Requirement
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,10 @@ class EnhancerInfo:
     # Fast enough on the Neural Engine to run there next to the GPU swap (GPEN 58 ms; GFPGAN
     # 610 ms on the ANE vs 115 ms on the GPU).
     neural_engine: bool = False
+    requirement: Requirement = ANY_APPLE_SILICON
+    # ms per face on the M3 Pro where it runs (ANE for neural_engine, else GPU), incl. pre/post;
+    # scaled to other Macs by the measured swap time (core.perf_probe, D45).
+    ref_ms: float = 100.0
 
     def is_available(self, models_dir: Path) -> bool:
         return (models_dir / self.file).is_file()
@@ -73,6 +78,10 @@ ENHANCERS: tuple[EnhancerInfo, ...] = (
         description="Light enhancer (256 px). Sharper eyes, skin and teeth; about 40% fewer FPS.",
         license="GPEN (Alibaba): academic / non-commercial use only",
         neural_engine=True,
+        ref_ms=70.0,
+        requirement=Requirement(
+            TIER_PRO, 16, "M Pro+ · 16 GB", "On base chips (MacBook Air) expect ~8-10 fps."
+        ),
     ),
     EnhancerInfo(
         id="gfpgan_1.4",
@@ -81,6 +90,10 @@ ENHANCERS: tuple[EnhancerInfo, ...] = (
         description="Strongest enhancer (512 px), the most detail; about 3x fewer FPS. "
         "Best for recordings.",
         license="GFPGAN (Tencent ARC): Apache-2.0; StyleGAN2 parts under the NVIDIA license",
+        ref_ms=115.0,
+        requirement=Requirement(
+            TIER_MAX, 16, "M Max+ · 16 GB · for recordings", "~6 fps on an M3 Pro."
+        ),
     ),
 )
 DEFAULT_ENHANCER = ENHANCERS[0].id

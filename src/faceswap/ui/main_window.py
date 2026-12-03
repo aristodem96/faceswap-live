@@ -54,6 +54,7 @@ from faceswap.core.landmarks import Landmarker
 from faceswap.core.model_catalog import MANIFEST, human_size, missing_required
 from faceswap.core.model_hub import PERFORMANCE_MODES, ModelHub, find_mode
 from faceswap.core.models import LazyModel, resolve_models_dir
+from faceswap.core.perf_probe import SLOW_FPS, SwapTimings, estimate_fps, time_generate
 from faceswap.core.permissions import (
     CameraAccess,
     camera_access,
@@ -64,6 +65,7 @@ from faceswap.core.session import LiveSession, SessionStats
 from faceswap.core.source_faces import Embedder, SourceFace, load_source_face
 from faceswap.core.source_gallery import HOTKEY_SLOTS, SourceGallery
 from faceswap.core.swapper import Swapper
+from faceswap.core.system_info import ANY_APPLE_SILICON, MacInfo, Requirement, mac_info
 from faceswap.output.recorder import (
     MicrophoneSource,
     Recorder,
@@ -75,6 +77,7 @@ from faceswap.output.recorder import (
 from faceswap.output.virtual_cam import VirtualCamError, VirtualCamSink
 from faceswap.ui.bridge import CoreBridge
 from faceswap.ui.download_dialog import confirm_download, download_models
+from faceswap.ui.hint_delegate import HintComboBox, set_item_hint
 from faceswap.ui.overlay import format_overlay
 from faceswap.ui.source_gallery import SourceGalleryWidget
 from faceswap.ui.swap_switch import SwapSwitch
@@ -225,11 +228,13 @@ class MainWindow(QMainWindow):
         embedder: LazyModel[Embedder] | None = None,
         vcam_factory: Callable[[int, int], FrameSink] = default_vcam_factory,
         recorder_factory: Callable[[Path, int, int, bool], RecorderLike] = default_recorder_factory,
+        mac: MacInfo | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("FaceSwap Live")
         self.config = config
         apply_theme(config.theme)  # before any widget is built (D43)
+        self.mac = mac or mac_info()  # for the hardware hints next to modes / models (D44)
         self._probe = probe
         self._session_factory = session_factory
         self._access_check = access_check
@@ -257,6 +262,10 @@ class MainWindow(QMainWindow):
         )
         # Real models only (tests inject fakes): offer to download missing model files.
         self._offer_downloads = detector is None and swapper is None and embedder is None
+        # Real models only: tests with fake models never time anything (D45).
+        self._self_measure = self._offer_downloads
+        self._measuring = False
+        self._measure_cancel = threading.Event()
         self._watched: set[int] = set()  # LazyModels with a failure callback attached
         self.gallery = SourceGallery()
         self._load_request = 0
@@ -273,6 +282,7 @@ class MainWindow(QMainWindow):
         self.bridge.source_failed.connect(self._on_source_failed)
         self.bridge.sources_done.connect(self._on_sources_done)
         self.bridge.model_failed.connect(self._on_model_failed)
+        self.bridge.perf_measured.connect(self._on_perf_measured)
         self._model_errors_shown: set[str] = set()
 
         self.video = VideoWidget()
@@ -354,15 +364,20 @@ class MainWindow(QMainWindow):
         self._build_appearance_menu()
         self._restyle()
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._restyle)
-        self.model_combo = QComboBox()
+        self.model_combo = HintComboBox()
         self.model_combo.setToolTip("Face swap model (only models found in the models folder)")
         self._fill_model_combo()
         self.model_combo.currentIndexChanged.connect(self._on_model_selected)
-        self.mode_combo = QComboBox()
+        self.mode_combo = HintComboBox()
         for mode in PERFORMANCE_MODES:
             self.mode_combo.addItem(mode.label, mode.id)
             index = self.mode_combo.count() - 1
-            self.mode_combo.setItemData(index, mode.description, Qt.ItemDataRole.ToolTipRole)
+            self.mode_combo.setItemData(
+                index,
+                f"{mode.description}\n\n{mode.requirement.tooltip(self.mac)}",
+                Qt.ItemDataRole.ToolTipRole,
+            )
+            self._hint_item(self.mode_combo, index, mode.requirement)
         self.mode_combo.setCurrentIndex(
             max(self.mode_combo.findData(find_mode(config.performance_mode).id), 0)
         )
@@ -391,7 +406,9 @@ class MainWindow(QMainWindow):
         )
         self.mouth_blur_slider.valueChanged.connect(self._on_mouth_blur_changed)
         self._update_mouth_controls()
-        self.enhance_combo = QComboBox()
+        self.mode_hint = QLabel()
+        self.enhance_hint = QLabel()
+        self.enhance_combo = HintComboBox()
         # Fit "GPEN 256" etc., not the longest "(download 340 MB)" item.
         self.enhance_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
@@ -411,6 +428,7 @@ class MainWindow(QMainWindow):
         )
         self.enhance_slider.valueChanged.connect(self._on_enhance_strength_changed)
         self._update_enhance_controls()
+        self._update_requirement_hints()
 
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Camera:"))
@@ -442,12 +460,14 @@ class MainWindow(QMainWindow):
         source_row.addWidget(self.model_combo)
         source_row.addWidget(QLabel("Mode:"))
         source_row.addWidget(self.mode_combo)
+        source_row.addWidget(self.mode_hint)
         source_row.addWidget(QLabel("Mask:"))
         source_row.addWidget(self.mask_combo)
 
         mouth_row = QHBoxLayout()
         mouth_row.addWidget(QLabel("Enhance:"))
         mouth_row.addWidget(self.enhance_combo)
+        mouth_row.addWidget(self.enhance_hint)
         mouth_row.addWidget(QLabel("Strength:"))
         mouth_row.addWidget(self.enhance_slider)
         mouth_row.addWidget(self.enhance_value)
@@ -473,6 +493,7 @@ class MainWindow(QMainWindow):
 
         # After the window is shown: a permission prompt may block the main thread.
         QTimer.singleShot(0, self.refresh_cameras)
+        QTimer.singleShot(1500, self.maybe_measure_speed)  # after the window is up
         self._sources_changed(sync_config=False)
         if self._offer_downloads and missing_required(self.models.models_dir):
             QTimer.singleShot(0, self._offer_required_download)  # once the window is up
@@ -547,8 +568,12 @@ class MainWindow(QMainWindow):
             self.model_combo.addItem(info.label, info.id)
             index = self.model_combo.count() - 1
             self.model_combo.setItemData(
-                index, f"{info.description}\nLicense: {info.license}", Qt.ItemDataRole.ToolTipRole
+                index,
+                f"{info.description}\nLicense: {info.license}\n\n"
+                f"{info.requirement.tooltip(self.mac)}",
+                Qt.ItemDataRole.ToolTipRole,
             )
+            self._hint_item(self.model_combo, index, info.requirement)
         if self.model_combo.count() == 0:
             self.model_combo.addItem("No swap model found", "")
             self.model_combo.setEnabled(False)
@@ -575,9 +600,11 @@ class MainWindow(QMainWindow):
             self.enhance_combo.addItem(label, info.id)
             self.enhance_combo.setItemData(
                 self.enhance_combo.count() - 1,
-                f"{info.description}\nLicense: {info.license}",
+                f"{info.description}\nLicense: {info.license}\n\n"
+                f"{info.requirement.tooltip(self.mac)}",
                 Qt.ItemDataRole.ToolTipRole,
             )
+            self._hint_item(self.enhance_combo, self.enhance_combo.count() - 1, info.requirement)
         current = self.config.enhancer if self._enhancer_model() is not None else "off"
         self.enhance_combo.setCurrentIndex(max(self.enhance_combo.findData(current), 0))
 
@@ -604,6 +631,7 @@ class MainWindow(QMainWindow):
         placement_before = (self.detector, self.swappers)
         self.config.enhancer = enhancer_id
         self._update_enhance_controls()
+        self._update_requirement_hints()
         if (self.detector, self.swappers) != placement_before:
             # GPEN took the Neural Engine: detector → GPU, no ANE swap worker (D35)
             self._on_models_changed()  # restarts a running session with the new models
@@ -627,12 +655,24 @@ class MainWindow(QMainWindow):
         if isinstance(data, str) and data:
             self.config.swap_model = data
             self._on_models_changed()
+            self._update_requirement_hints()  # timings are per swap model
+            self.maybe_measure_speed()
 
     def _on_mode_selected(self, combo_index: int) -> None:
         data = self.mode_combo.itemData(combo_index)
         if isinstance(data, str):
+            placement_before = self._placement()
             self.config.performance_mode = data
-            self._on_models_changed()
+            self._update_requirement_hints()
+            if self._placement() != placement_before:
+                self._on_models_changed()
+            elif self._session is not None:  # e.g. Low latency ↔ Light: same models, fps cap
+                self._session.update_settings(self._pipeline_settings())
+
+    def _placement(self) -> tuple[str, tuple[str, ...]]:
+        """Where the detector and the swap workers run; a change needs a session restart."""
+        mode, enhancer = self.config.performance_mode, self.config.enhancer
+        return self.models.detector_device(mode, enhancer), self.models.swap_units(mode, enhancer)
 
     def _on_mask_selected(self, combo_index: int) -> None:
         data = self.mask_combo.itemData(combo_index)
@@ -759,6 +799,7 @@ class MainWindow(QMainWindow):
     def start_session(self) -> None:
         if self.is_running or self.camera_combo.count() == 0:
             return
+        self._measure_cancel.set()  # the camera needs the GPU; measure again when stopped
         self._session_id += 1
         sid = self._session_id
         bridge = self.bridge
@@ -812,6 +853,7 @@ class MainWindow(QMainWindow):
         self._show_running(False)
         self._set_controls_enabled(True)
         self.video.clear()
+        QTimer.singleShot(1000, self.maybe_measure_speed)
         if not was_recording:  # keep "Saved <path>" visible
             self.statusBar().showMessage("Stopped", 3000)
 
@@ -1067,6 +1109,7 @@ class MainWindow(QMainWindow):
                 self.config.enhancer, self.config.performance_mode
             )
             == "CPUAndNeuralEngine",
+            max_fps=find_mode(self.config.performance_mode).max_fps,
         )
 
     def _on_swap_toggled(self, checked: bool) -> None:
@@ -1079,7 +1122,133 @@ class MainWindow(QMainWindow):
             self.toggle_recording()
 
     def show_help(self) -> None:
-        QMessageBox.information(self, "Shortcuts and tips", HELP_TEXT)
+        QMessageBox.information(
+            self, "Shortcuts and tips", f"{HELP_TEXT}\nThis Mac: {self.mac.summary}"
+        )
+
+    # ------------------------------------------------------------------ hardware hints (D44)
+
+    def _timings(self) -> SwapTimings | None:
+        """Swap speed measured on this Mac for the selected model, if still valid (D45)."""
+        c = self.config
+        if c.perf_gpu_swap_ms > 0 and c.perf_chip == self.mac.chip and c.perf_model == c.swap_model:
+            return SwapTimings(c.perf_gpu_swap_ms, c.perf_ane_swap_ms)
+        return None
+
+    def _hint(self, requirement: Requirement, mode_id: str, enhancer_id: str) -> tuple[str, bool]:
+        """(text, warn): measured FPS on this Mac when known, else the rough requirement."""
+        timings = self._timings()
+        if timings is None:
+            warn = requirement.fits(self.mac) is False
+            return ("⚠ " if warn else "") + requirement.short, warn
+        fps = estimate_fps(mode_id, enhancer_id, timings)
+        text = f"~{fps:.0f} fps on this Mac"
+        low_memory = 0 < self.mac.memory_gb < requirement.min_memory_gb
+        if low_memory:
+            text += f" · needs {requirement.min_memory_gb} GB"
+        warn = fps < SLOW_FPS or low_memory
+        return ("⚠ " if warn else "") + text, warn
+
+    def _hint_tooltip(self, requirement: Requirement) -> str:
+        tip = requirement.tooltip(self.mac)
+        if (timings := self._timings()) is not None:
+            ane = f", {timings.ane_ms:.0f} ms on the Neural Engine" if timings.ane_ms else ""
+            tip += (
+                f"\nMeasured on this Mac: one face swap {timings.gpu_ms:.0f} ms on the GPU{ane}; "
+                "fps above is estimated from that."
+            )
+        return tip
+
+    def _hint_item(self, combo: QComboBox, index: int, requirement: Requirement) -> None:
+        """The requirement right-aligned next to the item in the open list."""
+        warn = requirement.fits(self.mac) is False
+        set_item_hint(combo, index, ("⚠ " if warn else "") + requirement.short, warn)
+
+    @staticmethod
+    def _set_hint_label(label: QLabel, text: str, warn: bool, tooltip: str) -> None:
+        label.setText(text)
+        color = "#e0a040" if warn else "#8a93a3"
+        label.setStyleSheet(f"color: {color}; font-size: 11px;")
+        label.setToolTip(tooltip)
+
+    def _update_requirement_hints(self) -> None:
+        """Hints next to Mode / Enhance and next to every item of their open lists."""
+        mode_id, enhancer_id = self.config.performance_mode, self.config.enhancer
+        for i in range(self.mode_combo.count()):
+            mode = find_mode(str(self.mode_combo.itemData(i)))
+            text, warn = self._hint(mode.requirement, mode.id, enhancer_id)
+            set_item_hint(self.mode_combo, i, text, warn)
+        for i in range(self.enhance_combo.count()):
+            info = find_enhancer(str(self.enhance_combo.itemData(i)))
+            if info is not None:
+                text, warn = self._hint(info.requirement, mode_id, info.id)
+            elif self._timings() is not None:  # "Off": the fps without an enhancer
+                text, warn = self._hint(ANY_APPLE_SILICON, mode_id, "off")
+            else:
+                text, warn = "", False
+            set_item_hint(self.enhance_combo, i, text, warn)
+
+        mode = find_mode(mode_id)
+        text, warn = self._hint(mode.requirement, mode.id, enhancer_id)
+        self._set_hint_label(self.mode_hint, text, warn, self._hint_tooltip(mode.requirement))
+        info = find_enhancer(enhancer_id)
+        if info is None:
+            self._set_hint_label(self.enhance_hint, "", False, "")
+        else:
+            text, warn = self._hint(info.requirement, mode_id, info.id)
+            self._set_hint_label(
+                self.enhance_hint, text, warn, self._hint_tooltip(info.requirement)
+            )
+
+    # ------------------------------------------------------------------ self-measurement (D45)
+
+    def maybe_measure_speed(self) -> None:
+        """Once per Mac + swap model, while the camera is off: time the swap on the GPU and the
+        Neural Engine in a background thread (~1-3 s after the models are loaded)."""
+        if not self._self_measure or self._measuring or self.is_running:
+            return
+        if self._timings() is not None or not self.config.swap_model:
+            return
+        model_id = self.config.swap_model
+        gpu = self.models.swappers(model_id, "low_latency")[0]
+        smooth = self.models.swappers(model_id, "smooth")
+        ane = smooth[-1] if len(smooth) > 1 else None
+        cancel = threading.Event()
+        self._measure_cancel = cancel
+        self._measuring = True
+        bridge = self.bridge
+
+        def run() -> None:
+            gpu_ms = ane_ms = None
+            try:
+                gpu.request()
+                if (model := gpu.wait(180)) is not None:
+                    gpu_ms = time_generate(model, cancel=cancel)
+                if gpu_ms is not None and ane is not None and not cancel.is_set():
+                    ane.request()  # also makes a later switch to Smooth instant
+                    if (model := ane.wait(180)) is not None:
+                        ane_ms = time_generate(model, cancel=cancel)
+            except Exception:
+                logger.exception("Speed measurement failed")
+            finally:
+                ok = gpu_ms is not None and not cancel.is_set()
+                bridge.perf_measured.emit(model_id if ok else "", gpu_ms or 0.0, ane_ms or 0.0)
+
+        threading.Thread(target=run, name="speed-probe", daemon=True).start()
+
+    def _on_perf_measured(self, model_id: str, gpu_ms: float, ane_ms: float) -> None:
+        self._measuring = False
+        if not model_id:  # cancelled (camera started) or failed: retry when idle
+            return
+        self.config.perf_chip = self.mac.chip
+        self.config.perf_model = model_id
+        self.config.perf_gpu_swap_ms = max(round(gpu_ms, 1), 0.1)  # 0 means "not measured"
+        self.config.perf_ane_swap_ms = round(ane_ms, 1)
+        logger.info(
+            "Measured on %s: swap %.1f ms GPU, %.1f ms Neural Engine", self.mac.summary, gpu_ms,
+            ane_ms,
+        )  # fmt: skip
+        self._update_requirement_hints()
 
     # ------------------------------------------------------------------ appearance (D43)
 

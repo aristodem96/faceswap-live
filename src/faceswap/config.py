@@ -56,6 +56,11 @@ class AppConfig:
     # Recording (M9): "" = ~/Movies/FaceSwap Live; sound from the default microphone.
     recordings_dir: str = ""
     record_audio: bool = True
+    # Swap speed measured on this Mac (D45); re-measured when the chip or swap model changes.
+    perf_chip: str = ""
+    perf_model: str = ""
+    perf_gpu_swap_ms: float = 0.0
+    perf_ane_swap_ms: float = 0.0
     # Appearance (M10): dark | light | system (ui.theme, DECISIONS D43).
     theme: str = "dark"
     models_dir: str = ""  # empty = <project>/models

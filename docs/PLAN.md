@@ -99,6 +99,11 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Dark theme with an electric-blue accent by default; View → Appearance (D43)
 - [x] README: install, models, permissions, usage, troubleshooting, license/consent
 
+## M11 — Weaker Macs
+- [x] Detect the Mac (chip, memory); rough requirements next to modes and enhancers (D44)
+- [x] "Light" mode: Low latency capped at an even 15 fps, default on base chips (D44)
+- [x] Self-measurement of the swap speed on each Mac; hints show expected FPS (D45)
+
 ## Known issues
 - `opencv-python` (full) is used, not headless: insightface 2.1 depends on it (D9).
 - Environment baseline (2026-12-03): Python 3.11.8, numpy 2.4.6, opencv 5.1.0, onnxruntime 1.32.0,

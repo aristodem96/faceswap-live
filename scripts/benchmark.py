@@ -120,6 +120,7 @@ def main() -> int:
     parser.add_argument("--enhancer", choices=[e.id for e in ENHANCERS], default=None)
     parser.add_argument("--enhancer-on", choices=["gpu", "ane"], default="gpu")
     parser.add_argument("--strength", type=float, default=0.7, help="enhancer blend 0..1")
+    parser.add_argument("--max-fps", type=float, default=0.0, help="cap (Light mode: 15)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
@@ -190,6 +191,7 @@ def main() -> int:
             enhancer=enhancer,
             enhance_parallel=args.enhancer_on == "ane",
             enhance_strength=args.strength,
+            max_fps=args.max_fps,
         ),
     )
     session.start()

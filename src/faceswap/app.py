@@ -42,7 +42,13 @@ def main(argv: list[str] | None = None) -> int:
     cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
 
     config_path = default_config_path()
+    first_start = not config_path.exists()
     config = AppConfig.load(config_path)
+    if first_start:  # base chips / MacBook Air start in the light mode (D44)
+        from faceswap.core.model_hub import recommended_mode
+        from faceswap.core.system_info import mac_info
+
+        config.performance_mode = recommended_mode(mac_info())
     logger.info("FaceSwap Live %s, config %s", __version__, config_path)
 
     app = QApplication(sys.argv[:1])

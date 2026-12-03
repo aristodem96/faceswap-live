@@ -62,7 +62,7 @@ from faceswap.core.swapper import (
     paste_back,
 )
 from faceswap.core.tracker import OneEuroFilter, TrackedFace
-from faceswap.utils.fps import FpsMeter, timed
+from faceswap.utils.fps import FpsMeter, FrameLimiter, timed
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +97,8 @@ class PipelineSettings:
     # Engine): then it is a separate pipeline stage. On the same GPU a separate stage only adds
     # contention and latency (measured: GFPGAN 4.7 → 3.4 fps), so it runs right after the swap.
     enhance_parallel: bool = False
+    # Performance mode "light" (D44): process at most this many frames per second; 0 = all.
+    max_fps: float = 0.0
 
 
 NO_FACE_STATUS = "No face in view: showing the camera as is"
@@ -115,6 +117,7 @@ def pipeline_settings(
     swapper_available: bool = True,
     enhancer: LazyModel[Enhancer] | None = None,
     enhance_parallel: bool = False,
+    max_fps: float = 0.0,
 ) -> PipelineSettings:
     """Derive which stages run from user-facing settings.
 
@@ -136,6 +139,7 @@ def pipeline_settings(
         enhancer=enhancer,
         enhance_strength=enhance_strength_from_percent(config.enhance_strength),
         enhance_parallel=enhance_parallel,
+        max_fps=max_fps,
     )
 
 
@@ -266,6 +270,8 @@ class Pipeline:
         self._last_published = 0
         self.fps_meter = FpsMeter()  # published frames per second
         self.dropped_frames = 0  # captured frames skipped because the pipeline thread was busy
+        self.limited_frames = 0  # captured frames skipped on purpose by the max_fps cap
+        self._limiter = FrameLimiter()
         self.stale_results = 0  # swapped frames finished after a newer frame was published
 
     @property
@@ -575,6 +581,9 @@ class Pipeline:
             if last_seq:
                 self.dropped_frames += seq - last_seq - 1
             last_seq = seq
+            if not self._limiter.accept(frame.t_capture_ns, self.settings.max_fps):
+                self.limited_frames += 1
+                continue
             try:
                 result = self.process(frame)
             except Exception:

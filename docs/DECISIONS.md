@@ -431,3 +431,39 @@ video, a thin blue frame around it, Swapped in blue. View → Appearance: Dark (
 Match System, saved as `AppConfig.theme`; the light theme keeps the previous look (green Start).
 `is_dark(theme)` resolves from the chosen theme (only "system" asks macOS), so tests on the
 offscreen platform, which ignores the scheme request, behave the same.
+
+### D44. Hardware hints and a "Light" mode for base chips / MacBook Air (2026-12-03)
+User asked for a lighter model for a MacBook Air M4 16 GB. There is no lighter face-swap model of
+usable quality: inswapper 128 already is the light real-time one (SimSwap, HifiFace… are heavier).
+Measured on the M3 Pro, inswapper FP16 per face: GPU 54 ms, Neural Engine 120 ms, CPU 708 ms;
+peak memory in Smooth 2.3 GB. So memory is not the limit; the GPU is (Low latency is GPU-bound).
+Estimate for a base M4 (fewer GPU cores): Low latency ~11-14 fps, Smooth ~15-18 fps, less after
+a long call on a fanless Air.
+- `core/system_info.py` reads the chip and memory via `sysctl` (`machdep.cpu.brand_string`,
+  `hw.memsize`) → tier base / Pro / Max. Every mode, swap model and enhancer has a rough
+  `Requirement` ("M Pro+ · 16 GB"); the UI shows it next to Mode and Enhance, amber with ⚠ when
+  this Mac is below it, right-aligned next to every item in the open lists (`ui/hint_delegate.py`;
+  macOS combo popups show tooltips unreliably) and in the tooltips. Intel / unknown Macs get no warnings. Numbers are
+  estimates from one M3 Pro, the tooltips say so.
+- New mode **Light** = Low latency capped at **15 fps** (`PipelineSettings.max_fps`,
+  `utils.fps.FrameLimiter`). User asked for 18; chose 15 because with a 30 fps camera it is
+  exactly every 2nd frame (even 66 ms steps), while 18 alternates 33/66 ms steps and judders;
+  a base M4 likely tops out around 14-16 fps anyway. Measured on M3 Pro: 17.1 → 15.0 fps, latency
+  89 → 75 ms (the GPU is no longer saturated), GPU time left for the call app, less heat.
+  Limited frames are not counted as dropped. Switching between Light and Low latency only updates
+  the settings (same models, no session restart).
+- On the first start (no config file) base chips get Light, others keep Low latency.
+
+### D45. Every Mac measures its own swap speed; hints show expected FPS (2026-12-03)
+The tier table of D44 is a guess for any Mac other than the M3 Pro (an M1 Air and an M4 Air
+look the same to it). Owning every Mac to measure is impossible, so the app measures itself:
+once per chip + swap model, while the camera is off, a background thread times 8 warm
+`generate()` calls of the swap model on the GPU and on the Neural Engine
+(`core/perf_probe.time_generate`). The result is saved in the config (`perf_*` fields) and
+re-measured when the chip (config copied to another Mac) or the swap model changes. Starting the
+camera cancels a running measurement (it would disturb both); it retries after Stop.
+FPS per mode / enhancer comes from these two numbers with a small model calibrated on the M3 Pro
+(`estimate_fps`, table in its docstring; all five M3 Pro cases within the measured ranges, tests).
+Hints then read "~13 fps on this Mac", amber with ⚠ below 10 fps or when memory is below the
+requirement; until the first measurement finishes, the D44 tier hints are shown. Cost: loading
+the Neural Engine swap model once (it also makes a later switch to Smooth instant).

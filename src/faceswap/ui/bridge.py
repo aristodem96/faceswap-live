@@ -24,6 +24,7 @@ class CoreBridge(QObject):
     source_failed = Signal(int, str)  # request id, message
     sources_done = Signal(int)  # request id: the whole batch was processed
     model_failed = Signal(str, str)  # model name, message
+    perf_measured = Signal(str, float, float)  # swap model id, GPU ms, Neural Engine ms (D45)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)

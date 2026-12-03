@@ -59,3 +59,29 @@ def timed(
         yield
     finally:
         timings_ms[stage] = (clock() - start) / 1e6
+
+
+class FrameLimiter:
+    """Lets through at most `max_fps` frames per second, on an even grid of capture times.
+
+    With a 30 fps camera and max_fps=15 exactly every 2nd frame passes. A frame up to a quarter
+    interval early still passes (camera timestamps jitter by a few ms). Not thread-safe: used by
+    the pipeline thread only.
+    """
+
+    EARLY_TOLERANCE = 0.25  # of the interval
+
+    def __init__(self) -> None:
+        self._next_ns = 0
+
+    def accept(self, t_ns: int, max_fps: float) -> bool:
+        if max_fps <= 0:
+            self._next_ns = 0
+            return True
+        interval = int(1e9 / max_fps)
+        if self._next_ns and t_ns < self._next_ns - int(interval * self.EARLY_TOLERANCE):
+            return False
+        if t_ns - self._next_ns > interval:  # first frame, or after a pause: restart the grid
+            self._next_ns = t_ns
+        self._next_ns += interval
+        return True

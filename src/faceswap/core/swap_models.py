@@ -22,6 +22,7 @@ from faceswap.core.swapper import (
     Provider,
     Swapper,
 )
+from faceswap.core.system_info import ANY_APPLE_SILICON, TIER_BASE, Requirement
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,7 @@ class SwapModelInfo:
     description: str
     license: str
     factory: SwapperFactory
+    requirement: Requirement = ANY_APPLE_SILICON
 
     def is_available(self, models_dir: Path) -> bool:
         return (models_dir / self.file).is_file()
@@ -58,6 +60,7 @@ SWAP_MODELS: tuple[SwapModelInfo, ...] = (
         description="insightface inswapper, original FP32 weights. ~66 ms/face on GPU.",
         license="non-commercial research only (insightface)",
         factory=lambda path, providers: InswapperSwapper(path, providers=providers),
+        requirement=Requirement(TIER_BASE, 8, "M1+ · 8 GB · slower than FP16"),
     ),
 )
 DEFAULT_SWAP_MODEL = SWAP_MODELS[0].id

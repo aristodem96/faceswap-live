@@ -14,9 +14,11 @@ file with microphone sound.
   before use. This repository does not contain any models.
 
 ## Requirements
-- macOS on Apple Silicon (developed and measured on an M3 Pro)
+- macOS 13+ on Apple Silicon (developed and measured on an M3 Pro). Intel Macs and
+  Windows/Linux are not supported.
 - Python 3.11 (newer versions are not supported by insightface)
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`)
+- 8 GB memory is enough without an enhancer (the app uses ~2.3 GB), 16 GB with one.
 - Optional: [OBS Studio](https://obsproject.com/) 30+ for the virtual camera
   (`brew install --cask obs`)
 
@@ -57,10 +59,21 @@ uv run python -m faceswap
 |---|---|
 | Mode: **Low latency** | ~17 fps, ~90 ms delay: lips stay in sync with your voice. Use for calls. |
 | Mode: **Smooth** | ~21 fps, ~175-270 ms delay: smoother picture, lips lag in calls. |
+| Mode: **Light** | Low latency capped at a steady 15 fps: cooler, for MacBook Air / base chips (default there). |
 | Mask: **Oval** / Face outline | Oval is the safest; the outline follows your jaw line. |
 | **Keep my mouth** | Shows your real mouth: natural speech and teeth. |
 | **Enhance** | Re-renders the face sharper. GPEN ≈ −40 % FPS, GFPGAN ≈ −70 %. Best for recordings. |
 | **Overlay** / Show faces | Debug info and face boxes in the preview only (never in the output). |
+
+On the first start (camera off) the app times the face swap on your Mac for a few seconds and
+then shows next to every Mode and Enhance option the expected speed, e.g. `~13 fps on this Mac`;
+amber with ⚠ means it will be slow (under 10 fps) or needs more memory. Before that it shows
+rough requirements (`M Pro+ · 16 GB`). Typical speed:
+
+| Mac | Low latency | Smooth | Light | Enhance |
+|---|---|---|---|---|
+| M Pro / Max (M1 Pro and newer) | ~17 fps | ~21-24 fps | 15 fps | GPEN ok, GFPGAN for recordings |
+| Base chip (MacBook Air, M1-M4) | ~11-14 fps | ~15-18 fps | ≤15 fps | GPEN slow, GFPGAN very slow |
 
 The app uses a dark theme by default; **View → Appearance** switches to Light or Match System.
 Settings are saved automatically (`~/Library/Application Support/FaceSwapLive/config.json`).

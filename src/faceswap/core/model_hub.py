@@ -6,6 +6,12 @@ Measured on M3 Pro, 1 face, synthetic 1280x720@30 (scripts/benchmark.py):
 |-------------|-----------------------|----------|---------|---------------|
 | low_latency | GPU                   | ANE      | ~17 fps | ~90 ms        |
 | smooth      | GPU + Neural Engine   | GPU      | ~23 fps | ~175 ms       |
+| light       | GPU, capped at 15 fps | ANE      | ≤15 fps | ~90 ms        |
+
+"light" (D44) is low_latency capped at 15 fps = exactly every 2nd frame of a 30 fps camera (an
+even cadence; 18 fps would alternate 33/66 ms steps and judder). It leaves the GPU idle part of
+the time: cooler, no throttling on a fanless MacBook Air, more room for the call app. Base chips
+get it by default on the first start.
 
 Enhancer (M7, D31, D35): GPEN runs on the Neural Engine as a separate stage next to the GPU swap,
 in both modes. The detector moves to the GPU (+3 ms there) and smooth drops its ANE swap worker,
@@ -42,6 +48,7 @@ from faceswap.core.swap_models import (
     resolve_swap_model,
 )
 from faceswap.core.swapper import Swapper
+from faceswap.core.system_info import TIER_BASE, TIER_PRO, MacInfo, Requirement
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +59,8 @@ class PerformanceMode:
     detector_device: str  # "ane" | "gpu" | "cpu"
     swap_units: tuple[str, ...]  # CoreML MLComputeUnits per generation worker
     enhancer_units: str  # for enhancers that can use the Neural Engine (EnhancerInfo)
+    requirement: Requirement
+    max_fps: float = 0.0  # 0 = no cap
 
 
 PERFORMANCE_MODES: tuple[PerformanceMode, ...] = (
@@ -63,6 +72,9 @@ PERFORMANCE_MODES: tuple[PerformanceMode, ...] = (
         detector_device="ane",
         swap_units=("CPUAndGPU",),
         enhancer_units="CPUAndNeuralEngine",
+        requirement=Requirement(
+            TIER_BASE, 8, "M1+ · 8 GB · ~11-17 fps", "Best for calls: lips in sync."
+        ),
     ),
     PerformanceMode(
         id="smooth",
@@ -73,6 +85,25 @@ PERFORMANCE_MODES: tuple[PerformanceMode, ...] = (
         detector_device="gpu",
         swap_units=("CPUAndGPU", "CPUAndNeuralEngine"),
         enhancer_units="CPUAndNeuralEngine",  # replaces the ANE swap worker (D35)
+        requirement=Requirement(
+            TIER_PRO,
+            16,
+            "M Pro+ · 16 GB · ~20-24 fps",
+            "On base chips (MacBook Air) ~15-18 fps; uses both the GPU and the Neural Engine.",
+        ),
+    ),
+    PerformanceMode(
+        id="light",
+        label="Light",
+        description="Like Low latency, capped at an even 15 fps: steady and cool on a MacBook Air, "
+        "leaves GPU time for the call app. ~90 ms delay, lips in sync.",
+        detector_device="ane",
+        swap_units=("CPUAndGPU",),
+        enhancer_units="CPUAndNeuralEngine",
+        requirement=Requirement(
+            TIER_BASE, 8, "M1+ · 8 GB · steady 15 fps", "Made for MacBook Air and base chips."
+        ),
+        max_fps=15.0,
     ),
 )
 DEFAULT_MODE = PERFORMANCE_MODES[0].id
@@ -80,6 +111,11 @@ DEFAULT_MODE = PERFORMANCE_MODES[0].id
 
 def find_mode(mode_id: str) -> PerformanceMode:
     return next((m for m in PERFORMANCE_MODES if m.id == mode_id), PERFORMANCE_MODES[0])
+
+
+def recommended_mode(mac: MacInfo) -> str:
+    """Default mode for a first start: Light on base chips, Low latency otherwise."""
+    return "light" if mac.tier == TIER_BASE else DEFAULT_MODE
 
 
 class ModelHub:

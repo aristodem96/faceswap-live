@@ -71,3 +71,9 @@ def test_enhancer_placement_per_mode(tmp_path: Path) -> None:
     assert lazy is hub.enhancer("gpen_bfr_256", "smooth")  # same ANE session in both modes
     hub.reset()
     assert hub.enhancer("gpen_bfr_256", "low_latency") is not lazy
+
+
+def test_light_mode_is_low_latency_with_a_cap() -> None:
+    light, low = find_mode("light"), find_mode("low_latency")
+    assert light.max_fps == 15.0 and low.max_fps == 0.0
+    assert (light.detector_device, light.swap_units) == (low.detector_device, low.swap_units)

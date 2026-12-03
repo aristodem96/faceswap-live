@@ -65,6 +65,7 @@ def make_window(
     config: AppConfig | None = None,
     vcam_factory: Callable[[int, int], Any] | None = None,
     recorder_factory: Callable[..., Any] | None = None,
+    mac: Any = None,
 ) -> MainWindow:
     def request() -> CameraAccess:
         if requests is not None:
@@ -88,6 +89,7 @@ def make_window(
         embedder=LazyModel("emb", FakeEmbedder),
         **({"vcam_factory": vcam_factory} if vcam_factory is not None else {}),
         **({"recorder_factory": recorder_factory} if recorder_factory is not None else {}),
+        mac=mac,
     )
 
 
@@ -741,3 +743,90 @@ def test_unknown_theme_falls_back_to_dark(qapp: QApplication) -> None:
     finally:
         window.close()
         window.deleteLater()
+
+
+def test_requirement_hints_warn_on_a_base_chip(qapp: QApplication) -> None:
+    from PySide6.QtCore import Qt
+
+    from faceswap.core.system_info import TIER_BASE, MacInfo
+
+    config = AppConfig(performance_mode="smooth")
+    window = make_window(FakeCamera(), config=config, mac=MacInfo("Apple M4", 16, TIER_BASE))
+    try:
+        assert window.mode_hint.text().startswith("⚠")
+        assert "may be slow" in window.mode_hint.toolTip()
+        window.mode_combo.setCurrentIndex(window.mode_combo.findData("light"))
+        assert window.mode_hint.text() == "M1+ · 8 GB · steady 15 fps"
+        assert window.enhance_hint.text() == ""  # enhancer off
+        from faceswap.ui.hint_delegate import HINT_ROLE, HINT_WARN_ROLE
+
+        smooth = window.mode_combo.findData("smooth")
+        assert window.mode_combo.itemData(smooth, HINT_ROLE).startswith("⚠")
+        assert window.mode_combo.itemData(smooth, HINT_WARN_ROLE) is True
+        gfpgan = window.enhance_combo.findData("gfpgan_1.4")
+        assert "M Max+" in window.enhance_combo.itemData(gfpgan, HINT_ROLE)
+        assert window.mode_combo.itemText(smooth) == "Smooth"  # closed combo: name only
+        assert "Apple M4 · 16 GB" in window.mode_combo.itemData(
+            window.mode_combo.findData("light"), Qt.ItemDataRole.ToolTipRole
+        )
+    finally:
+        window.close()
+
+
+def test_light_mode_caps_fps_without_restart(qapp: QApplication) -> None:
+    window = make_window(FakeCamera(fps=100))
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.start_session()
+    session = window._session
+    window.mode_combo.setCurrentIndex(window.mode_combo.findData("light"))
+    assert window._session is session  # same models: settings update only
+    assert window._pipeline_settings().max_fps == 15.0
+    window.stop_session()
+    window.close()
+
+
+def test_measured_speed_replaces_rough_hints(qapp: QApplication) -> None:
+    from faceswap.core.system_info import TIER_PRO, MacInfo
+
+    mac = MacInfo("Apple M3 Pro", 36, TIER_PRO)
+    window = make_window(FakeCamera(), mac=mac)
+    try:
+        assert window.mode_hint.text() == "M1+ · 8 GB · ~11-17 fps"  # nothing measured yet
+        window._self_measure = True  # the fake swapper stands in for the real one
+        window.maybe_measure_speed()
+        assert process_until(qapp, lambda: window.config.perf_gpu_swap_ms > 0)
+        assert window.config.perf_chip == "Apple M3 Pro"
+        assert window.config.perf_model == window.config.swap_model
+        assert window.mode_hint.text().endswith("fps on this Mac")
+        assert "Measured on this Mac" in window.mode_hint.toolTip()
+
+        # Realistic numbers: GFPGAN is slow here, GPEN fine.
+        window._on_perf_measured(window.config.swap_model, 54.0, 120.0)
+        from faceswap.ui.hint_delegate import HINT_ROLE, HINT_WARN_ROLE
+
+        combo = window.enhance_combo
+        gfpgan = combo.findData("gfpgan_1.4")
+        assert combo.itemData(gfpgan, HINT_ROLE) == "⚠ ~5 fps on this Mac"
+        assert combo.itemData(gfpgan, HINT_WARN_ROLE) is True
+        assert combo.itemData(combo.findData("gpen_bfr_256"), HINT_ROLE) == "~13 fps on this Mac"
+        assert combo.itemData(combo.findData("off"), HINT_ROLE) == "~17 fps on this Mac"
+
+        # The config was copied to another Mac: back to rough hints until it measures itself.
+        window.mac = MacInfo("Apple M4", 16, TIER_PRO - 1)
+        window._update_requirement_hints()
+        assert window.mode_hint.text() == "M1+ · 8 GB · ~11-17 fps"
+    finally:
+        window.close()
+
+
+def test_starting_the_camera_cancels_the_measurement(qapp: QApplication) -> None:
+    window = make_window(FakeCamera(fps=100))
+    try:
+        assert process_until(qapp, lambda: window.start_button.isEnabled())
+        window.start_session()
+        window._self_measure = True
+        window.maybe_measure_speed()  # camera on: nothing is measured
+        assert not window._measuring
+        window.stop_session()
+    finally:
+        window.close()
