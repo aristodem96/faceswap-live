@@ -13,14 +13,17 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] `/check` passes (ruff, mypy strict, pytest)
 
 ## M1 — Live camera window
-- [ ] `core/frame_slot.py`: thread-safe latest-frame slot (overwrite, seq id, wait for new) + tests
-- [ ] `core/capture.py`: capture thread on AVFoundation, 1280×720 request, actual size/FPS read back, clean stop; `CameraError` with permission hint
-- [ ] Camera enumeration (probe indices; names via `system_profiler SPCameraDataType` if feasible)
-- [ ] `utils/fps.py`: rolling FPS meter + stage timer + tests
-- [ ] `ui/main_window.py`: preview widget (QImage from BGR without extra copies), camera combo, Start/Stop
-- [ ] Qt bridge: core → UI via signal, UI never blocks on core
-- [ ] FPS overlay (capture FPS, display FPS)
-- [ ] Visual check by user: smooth preview, camera switch, no lag growth
+- [x] `core/frame_slot.py`: thread-safe latest-frame slot (overwrite, seq id, wait for new) + tests
+- [x] `core/capture.py`: capture thread on AVFoundation, 1280×720 request, actual size/FPS read back, clean stop; `CameraError` with permission hint
+- [x] Camera enumeration: names from `system_profiler` (instant), probing as fallback (D12)
+- [x] Camera permission check via AVFoundation status + main-thread prompt (D13)
+- [x] `utils/fps.py`: rolling FPS meter + stage timer + tests
+- [x] `core/pipeline.py` (passthrough) + `core/session.py` (capture + pipeline wiring)
+- [x] `ui/main_window.py`: preview widget (QImage BGR888, no copies), camera combo, Start/Stop
+- [x] Qt bridge: core → UI via coalesced signal, UI never blocks on core
+- [x] FPS overlay (camera / process / display FPS, capture→display latency)
+- [x] Headless tests: fake camera end-to-end, offscreen UI (start/stop/errors/permissions)
+- [x] Visual check by user: smooth preview, correct camera names, camera switch, clean close
 
 ## M2 — Face detection
 - [ ] `scripts/download_models.py` with SHA256 manifest (buffalo_l first) — **ask before downloading**
@@ -82,3 +85,7 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - `opencv-python` (full) is used, not headless: insightface 2.1 depends on it (D9).
 - Environment baseline (2026-12-03): Python 3.11.8, numpy 2.4.6, opencv 5.1.0, onnxruntime 1.32.0,
   insightface 2.1, PySide6 6.12.1, pyvirtualcam 0.15.0. OBS Studio not installed yet (needed in M8).
+- Camera 0 (FaceTime HD) measured headless: 1280x720 @ 29.9 fps, passthrough pipeline +0.12 ms,
+  stop 17 ms. Opening the camera takes ~1.5 s (AVFoundation).
+- OpenCV prints a harmless "out device of bound" line to stderr when probing; it bypasses
+  `cv2.utils.logging` (native AVFoundation backend output).

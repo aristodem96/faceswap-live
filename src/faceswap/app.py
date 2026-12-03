@@ -1,8 +1,10 @@
-"""Application entry point: wires config, core pipeline and the Qt window."""
+"""Application entry point: wires config, core and the Qt window."""
 
 from __future__ import annotations
 
+import argparse
 import logging
+import sys
 
 from faceswap import __version__
 from faceswap.config import AppConfig, default_config_path
@@ -18,10 +20,39 @@ def configure_logging(level: int = logging.INFO) -> None:
     )
 
 
-def main() -> int:
-    configure_logging()
-    config = AppConfig.load(default_config_path())
-    logger.info("FaceSwap Live %s, camera index %d", __version__, config.camera_index)
-    # The Qt window arrives in M1.
-    logger.info("UI is not implemented yet (milestone M1).")
-    return 0
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="faceswap", description="Real-time webcam face swap")
+    parser.add_argument("--version", action="version", version=f"FaceSwap Live {__version__}")
+    parser.add_argument("--debug", action="store_true", help="verbose logging")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    configure_logging(logging.DEBUG if args.debug else logging.INFO)
+
+    # Heavy imports after arg parsing, so `--version` / `--help` stay instant.
+    import cv2
+    from PySide6.QtWidgets import QApplication
+
+    from faceswap.ui.main_window import MainWindow
+
+    # Probing non-existent camera indices makes OpenCV log warnings; keep only real errors.
+    cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
+
+    config_path = default_config_path()
+    config = AppConfig.load(config_path)
+    logger.info("FaceSwap Live %s, config %s", __version__, config_path)
+
+    app = QApplication(sys.argv[:1])
+    app.setApplicationName("FaceSwap Live")
+    window = MainWindow(config)
+    window.resize(1100, 720)
+    window.show()
+    exit_code = app.exec()
+
+    try:
+        config.save(config_path)
+    except OSError as exc:
+        logger.warning("Could not save config to %s: %s", config_path, exc)
+    return exit_code

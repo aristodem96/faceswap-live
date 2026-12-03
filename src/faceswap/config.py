@@ -27,6 +27,7 @@ class AppConfig:
     camera_index: int = 0
     capture_width: int = 1280
     capture_height: int = 720
+    show_overlay: bool = True
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:

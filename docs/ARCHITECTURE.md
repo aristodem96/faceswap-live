@@ -1,6 +1,6 @@
 # Architecture
 
-Status: **design draft** (written before code, M0). Update as modules land.
+Status: M1 implemented (capture → passthrough pipeline → UI). Later modules are still design.
 
 ## Goals that shape the design
 1. Low latency over completeness: always process the *newest* frame; drop stale ones.
@@ -63,7 +63,12 @@ Exact model tensor layouts are to be verified against the installed insightface/
   mouth mask size/blur, enhancer, vcam, record dir, sources list, selected source…). JSON
   load/save; unknown keys ignored, missing keys default. Lives in
   `~/Library/Application Support/FaceSwapLive/config.json`.
-- `core/capture.py` — `CameraCapture` (thread), `list_cameras()`, `CameraError`.
+- `core/capture.py` — `CameraCapture` (thread), `CapturedFrame`, `VideoSource` protocol (fakeable).
+- `core/cameras.py` — `list_cameras()` (system_profiler names), `probe_cameras()` fallback.
+- `core/permissions.py` — `camera_access()` (AVFoundation TCC status via ctypes),
+  `request_camera_access_on_main_thread()`.
+- `core/session.py` — `LiveSession`: owns slots + capture + pipeline; the only object the UI drives.
+- `core/errors.py` — `FaceSwapError`, `CameraError`, permission hint text.
 - `core/frame_slot.py` — generic `LatestSlot[T]`.
 - `core/models.py` — model paths, existence checks, `ModelNotFoundError`, providers/session options.
 - `core/detector.py` — `FaceDetector` (insightface FaceAnalysis, live: detection only; landmarks

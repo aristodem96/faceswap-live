@@ -1,0 +1,147 @@
+"""Headless UI tests (Qt offscreen platform) with a fake camera — no hardware needed."""
+
+from __future__ import annotations
+
+import os
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+
+from faceswap.config import AppConfig
+from faceswap.core.cameras import CameraDevice
+from faceswap.core.capture import CaptureFormat
+from faceswap.core.permissions import CameraAccess
+from faceswap.core.session import LiveSession, SessionStats
+from faceswap.ui.main_window import MainWindow
+from faceswap.ui.overlay import format_overlay
+from tests.fakes import FakeCamera
+
+
+@pytest.fixture(scope="module")
+def qapp() -> Iterator[QApplication]:
+    app = QApplication.instance() or QApplication([])
+    assert isinstance(app, QApplication)
+    yield app
+
+
+def process_until(app: QApplication, predicate: Callable[[], bool], timeout_s: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
+
+
+def make_window(
+    cam: FakeCamera,
+    devices: list[CameraDevice] | None = None,
+    access: CameraAccess = CameraAccess.AUTHORIZED,
+    access_after_request: CameraAccess = CameraAccess.AUTHORIZED,
+    requests: list[int] | None = None,
+) -> MainWindow:
+    def request() -> CameraAccess:
+        if requests is not None:
+            requests.append(1)
+        return access_after_request
+
+    if devices is None:
+        devices = [CameraDevice(0, "Fake", cam.width, cam.height)]
+
+    def factory(index: int, **kwargs: Any) -> LiveSession:
+        return LiveSession(index, source_factory=lambda _i: cam, **kwargs)
+
+    return MainWindow(
+        AppConfig(),
+        probe=lambda: devices,
+        session_factory=factory,
+        access_check=lambda: access,
+        access_request=request,
+    )
+
+
+def test_start_shows_frames_then_stop(qapp: QApplication) -> None:
+    cam = FakeCamera(fps=100)
+    window = make_window(cam)
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    assert window.camera_combo.count() == 1
+
+    window.start_session()
+    assert window.is_running
+    assert process_until(qapp, lambda: window.video._image is not None)
+    assert process_until(qapp, lambda: any("Camera" in line for line in window.video._overlay))
+
+    window.stop_session()
+    assert not window.is_running
+    assert cam.released.is_set()
+    assert window.video._image is None
+    window.close()
+
+
+def test_no_cameras_disables_start(qapp: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    window = make_window(FakeCamera(), devices=[])
+    assert process_until(qapp, lambda: bool(shown))
+    assert not window.start_button.isEnabled()
+    window.close()
+
+
+def test_camera_error_stops_session_and_shows_message(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    window = make_window(FakeCamera(opened=False))
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.start_session()
+    assert process_until(qapp, lambda: bool(shown))
+    assert "Cannot open camera" in shown[0]
+    assert not window.is_running
+    assert window.start_button.text() == "Start"
+    window.close()
+
+
+def test_format_overlay() -> None:
+    stats = SessionStats(30.0, 29.5, 3, CaptureFormat(1280, 720, 30.0))
+    lines = format_overlay(stats, 29.9, 41.2, {"detect": 8.25})
+    assert lines[0].startswith("Camera") and "1280x720" in lines[0]
+    assert "dropped 3" in lines[1]
+    assert "41.2 ms" in lines[3]
+    assert "detect" in lines[4] and "8.2" in lines[4]
+
+
+def test_denied_permission_shows_hint_and_skips_probe(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    window = make_window(FakeCamera(), access=CameraAccess.DENIED)
+    assert process_until(qapp, lambda: bool(shown))
+    assert "Privacy & Security" in shown[0]
+    assert window.camera_combo.count() == 0
+    assert not window.start_button.isEnabled()
+    assert window.refresh_button.isEnabled()  # user can retry after granting access
+    window.close()
+
+
+def test_undetermined_permission_requests_then_probes(qapp: QApplication) -> None:
+    requests: list[int] = []
+    window = make_window(FakeCamera(), access=CameraAccess.NOT_DETERMINED, requests=requests)
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    assert requests == [1]
+    assert window.camera_combo.count() == 1
+    window.close()

@@ -59,3 +59,20 @@ uv resolved insightface 2.1 (prebuilt, no local compile). Differences found by r
 — Cheap to keep from day one, catches threading/Optional bugs early. Third-party libs without stubs
 (cv2, insightface, onnxruntime, pyvirtualcam) are `ignore_missing_imports`. Scripts/tests are not
 type-checked strictly.
+
+### D12. Camera names from `system_profiler`, ordered by unique ID like OpenCV (2026-12-03)
+— OpenCV's AVFoundation backend sorts devices by `uniqueID` (its binary references
+`devicesWithMediaType:`, `sortedArrayUsingComparator:`, `uniqueID`), so indices do NOT follow the
+system_profiler order. First version mapped by system_profiler order → user saw FaceTime and
+iPhone swapped. Fix: sort system_profiler entries by `spcamera_unique-id`; if any entry lacks it,
+fall back to `probe_cameras()` (unnamed). Instant and doesn't wake Continuity cameras (probing
+took ~5 s). — Alternatives: pyobjc AVFoundation enumeration (exact, new dependency); Qt
+`QMediaDevices` (names, ordering vs OpenCV not guaranteed). Revisit if a mismatch shows up again.
+
+### D13. Camera permission via AVFoundation status (ctypes) + prompt on the main thread (2026-12-03)
+— OpenCV can only show the macOS permission prompt when the camera is opened on the main thread
+("can not spin main run loop from other thread"). We query `authorizationStatusForMediaType:` via
+ctypes (no new dependency): Denied/Restricted → message with the fix; NotDetermined → open camera
+0 on the main thread to trigger the prompt; Authorized → enumerate in background.
+`QCameraPermission` was rejected: for a non-bundled Python process it reported Granted while
+AVFoundation said NotDetermined. — Alternative: pyobjc (cleaner API, extra dependency).
