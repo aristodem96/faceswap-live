@@ -81,7 +81,7 @@ class AudioSource(Protocol):
 
 
 class MicrophoneSource:
-    """Default system input via sounddevice (PortAudio), float32, mono."""
+    """The real microphone (core.voice.real_microphone) via sounddevice, float32, mono."""
 
     def __init__(self, sample_rate: int = SAMPLE_RATE, channels: int = 1) -> None:
         self.sample_rate = sample_rate
@@ -103,8 +103,16 @@ class MicrophoneSource:
             callback(np.array(indata, dtype=np.float32, copy=True), t_first)
 
         try:
+            from faceswap.core.voice import real_microphone
+
+            # The real microphone even when the system input is BlackHole (D52).
+            mic = real_microphone()
             self._stream = sd.InputStream(
-                samplerate=sr, channels=self.channels, dtype="float32", callback=on_audio
+                samplerate=sr,
+                channels=self.channels,
+                dtype="float32",
+                callback=on_audio,
+                device=mic.index if mic is not None else None,
             )
             self._stream.start()
         except Exception as exc:  # PortAudioError, no input device…

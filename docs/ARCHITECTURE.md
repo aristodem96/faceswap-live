@@ -117,6 +117,8 @@ Inside processing (M4, D23–D25):
 - `core/voice.py` — `PitchShifter` (streaming phase vocoder: pitch + timbre, numpy),
   `VoiceChanger` (mic → shifter → BlackHole, duplex PortAudio stream, listeners for the
   recorder), `preview_voice()` for the Test button (D50).
+- `core/audio_volume.py` — output volume / mute of a device via CoreAudio (ctypes): the voice
+  changer sets BlackHole to 100 % (D52).
 - `core/helper_apps.py` — BlackHole / OBS: installed checks, SHA256-pinned downloads,
   `.pkg` install behind the macOS admin prompt, OBS `.dmg` copy, PortAudio rescan (D51);
   `ui/call_setup.py` — Help → Voice and Camera for Calls… (status + Install buttons).

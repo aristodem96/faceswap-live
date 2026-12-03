@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QSlider,
     QStyle,
@@ -71,10 +72,12 @@ from faceswap.core.swapper import Swapper
 from faceswap.core.system_info import ANY_APPLE_SILICON, MacInfo, Requirement, mac_info
 from faceswap.core.voice import (
     PITCH_RANGE,
+    STEREO_MODES,
     TIMBRE_RANGE,
     VoiceChanger,
     VoiceError,
     VoiceListener,
+    level_to_meter,
     preview_voice,
 )
 from faceswap.output.recorder import (
@@ -243,6 +246,8 @@ class VoiceLike(Protocol):
     sample_rate: int
     semitones: float
     timbre: float
+    stereo_mode: str
+    level: float  # peak sent to the virtual mic (0..1), for the level meter
 
     @property
     def is_running(self) -> bool: ...
@@ -511,6 +516,17 @@ class MainWindow(QMainWindow):
             "(about the video's own delay, so lips stay in sync)."
         )
         self.voice_checkbox.toggled.connect(self._on_voice_toggled)
+        self.voice_meter = QProgressBar()
+        self.voice_meter.setRange(0, 100)
+        self.voice_meter.setTextVisible(False)
+        self.voice_meter.setFixedSize(90, 10)
+        self.voice_meter.setToolTip(
+            "Level of the voice sent to BlackHole 2ch. Moves while you speak = the call app "
+            "gets your changed voice when its microphone is BlackHole 2ch."
+        )
+        self._voice_meter_timer = QTimer(self)
+        self._voice_meter_timer.setInterval(66)  # ~15 updates/s
+        self._voice_meter_timer.timeout.connect(self._update_voice_meter)
         self.pitch_slider, self.pitch_value = self._make_slider(
             PITCH_RANGE, config.voice_pitch, "Pitch in semitones: higher or lower voice"
         )
@@ -527,7 +543,22 @@ class MainWindow(QMainWindow):
             "Record 3 seconds from the microphone, then play them changed on the speakers"
         )
         self.voice_test_button.clicked.connect(self.test_voice)
+        self.voice_target_combo = QComboBox()
+        for mode_id, label, tip in STEREO_MODES:
+            self.voice_target_combo.addItem(label, mode_id)
+            self.voice_target_combo.setItemData(
+                self.voice_target_combo.count() - 1, tip, Qt.ItemDataRole.ToolTipRole
+            )
+        self.voice_target_combo.setToolTip(
+            "Where you call from. Keep the default for Safari and FaceTime. Switch only if you "
+            "call from Chrome, Zoom or Discord and the other side does not hear you."
+        )
+        self.voice_target_combo.setCurrentIndex(
+            max(self.voice_target_combo.findData(config.voice_stereo), 0)
+        )
+        self.voice_target_combo.currentIndexChanged.connect(self._on_voice_target_changed)
         self._update_voice_labels()
+        self._update_voice_controls()
 
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Camera:"))
@@ -584,6 +615,7 @@ class MainWindow(QMainWindow):
         voice_row = QHBoxLayout()
         voice_row.addWidget(QLabel("Voice:"))
         voice_row.addWidget(self.voice_checkbox)
+        voice_row.addWidget(self.voice_meter)
         voice_row.addWidget(QLabel("Pitch:"))
         voice_row.addWidget(self.pitch_slider)
         voice_row.addWidget(self.pitch_value)
@@ -591,6 +623,8 @@ class MainWindow(QMainWindow):
         voice_row.addWidget(self.timbre_slider)
         voice_row.addWidget(self.timbre_value)
         voice_row.addWidget(self.voice_test_button)
+        voice_row.addWidget(QLabel("Call in:"))
+        voice_row.addWidget(self.voice_target_combo)
         voice_row.addStretch(1)
 
         root = QVBoxLayout()
@@ -1137,6 +1171,7 @@ class MainWindow(QMainWindow):
             return
         voice = self._voice_factory(self.config.voice_output)
         voice.semitones, voice.timbre = self.config.voice_pitch, self.config.voice_timbre
+        voice.stereo_mode = self.voice_target_combo.currentData()
         try:
             try:
                 voice.start()
@@ -1152,8 +1187,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Voice", str(exc))
             return
         self._voice = voice
+        self._voice_meter_timer.start()
+        self._update_voice_controls()
         self.statusBar().showMessage(
-            "Voice changer on: pick 'BlackHole 2ch' as the microphone in the call app", 6000
+            "Voice changer on: pick 'BlackHole 2ch' as the microphone in the call app "
+            "(Safari/FaceTime: Control Center → Mic Mode → Standard)",
+            8000,
         )
 
     def ensure_blackhole(self) -> bool:
@@ -1216,8 +1255,15 @@ class MainWindow(QMainWindow):
 
     def _stop_voice(self) -> None:
         voice, self._voice = self._voice, None
+        self._voice_meter_timer.stop()
+        self.voice_meter.setValue(0)
+        self._update_voice_controls()
         if voice is not None:
             voice.stop()
+
+    def _update_voice_meter(self) -> None:
+        voice = self._voice
+        self.voice_meter.setValue(level_to_meter(voice.level) if voice is not None else 0)
 
     def _on_voice_pitch_changed(self, value: int) -> None:
         self.config.voice_pitch = value
@@ -1230,6 +1276,26 @@ class MainWindow(QMainWindow):
         if self._voice is not None:
             self._voice.timbre = value
         self._update_voice_labels()
+
+    def _on_voice_target_changed(self, _index: int) -> None:
+        mode = self.voice_target_combo.currentData()
+        self.config.voice_stereo = mode
+        if self._voice is not None:
+            self._voice.stereo_mode = mode
+
+    def _update_voice_controls(self) -> None:
+        """Pitch, Timbre, Test and Call in only matter while "Change voice" is on."""
+        on = self._voice is not None
+        for widget in (
+            self.pitch_slider,
+            self.pitch_value,
+            self.timbre_slider,
+            self.timbre_value,
+            self.voice_test_button,
+            self.voice_target_combo,
+            self.voice_meter,
+        ):
+            widget.setEnabled(on)
 
     def _update_voice_labels(self) -> None:
         self.pitch_value.setText(f"{self.pitch_slider.value():+d}")

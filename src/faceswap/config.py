@@ -66,6 +66,7 @@ class AppConfig:
     voice_pitch: int = 0
     voice_timbre: int = 0
     voice_output: str = ""
+    voice_stereo: str = "mac_apps"  # core.voice.STEREO_MODES: mac_apps | same (D53)
     # Swap speed measured on this Mac (D45); re-measured when the chip or swap model changes.
     perf_chip: str = ""
     perf_model: str = ""

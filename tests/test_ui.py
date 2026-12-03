@@ -935,6 +935,8 @@ class FakeVoice:
     def __init__(self, output: str, fail: bool = False) -> None:
         self.output, self.fail = output, fail
         self.semitones = self.timbre = 0.0
+        self.stereo_mode = ""
+        self.level = 0.0
         self.running = False
         self.listeners: list[Any] = []
 
@@ -969,15 +971,25 @@ def test_voice_changer_follows_checkbox_and_sliders(qapp: QApplication) -> None:
     config = AppConfig(voice_pitch=-4, voice_timbre=2)
     window = make_window(FakeCamera(fps=100), config=config, voice_factory=factory)
     assert window.pitch_value.text() == "-4" and window.timbre_value.text() == "+2"
+    assert not window.pitch_slider.isEnabled() and not window.voice_target_combo.isEnabled()
     window.voice_checkbox.setChecked(True)  # works without the camera
     voice = voices[0]
     assert voice.running and (voice.semitones, voice.timbre) == (-4, 2)
+    assert window.pitch_slider.isEnabled() and window.voice_target_combo.isEnabled()
+    assert voice.stereo_mode == "mac_apps"
+    window.voice_target_combo.setCurrentIndex(window.voice_target_combo.findData("same"))
+    assert voice.stereo_mode == "same" and window.config.voice_stereo == "same"
     window.pitch_slider.setValue(5)
     window.timbre_slider.setValue(-3)
     assert (voice.semitones, voice.timbre) == (5, -3)
     assert (window.config.voice_pitch, window.config.voice_timbre) == (5, -3)
+    voice.level = 0.1  # -20 dBFS
+    window._update_voice_meter()
+    assert window.voice_meter.value() == 67 and window._voice_meter_timer.isActive()
     window.voice_checkbox.setChecked(False)
     assert not voice.running
+    assert window.voice_meter.value() == 0 and not window._voice_meter_timer.isActive()
+    assert not window.timbre_slider.isEnabled() and not window.voice_test_button.isEnabled()
     window.voice_checkbox.setChecked(True)
     window.close()  # closing the window stops the voice
     assert not voices[1].running

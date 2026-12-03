@@ -122,10 +122,22 @@ def test_start_without_blackhole_explains_how_to_install(mic_allowed: None) -> N
     assert not changer.is_running
 
 
-def test_start_refuses_blackhole_as_the_system_microphone(mic_allowed: None) -> None:
+def test_start_refuses_a_virtual_microphone_as_input(mic_allowed: None) -> None:
     changer = VoiceChanger(devices=lambda: DEVICES, input_device=lambda: DEVICES[2])
-    with pytest.raises(VoiceError, match="System Settings"):
+    with pytest.raises(VoiceError, match="real microphone"):
         changer.start()
+
+
+def test_pick_microphone_skips_the_virtual_one() -> None:
+    from faceswap.core.voice import pick_microphone
+
+    iphone = AudioDevice(4, "iPhone Microphone", 1, 0)
+    devices = [iphone, *DEVICES]
+    assert pick_microphone(devices, DEVICES[0]) == DEVICES[0]  # system input is real
+    assert pick_microphone(devices, iphone) == iphone  # the user's choice stays
+    assert pick_microphone(devices, DEVICES[2]) == DEVICES[0]  # BlackHole → built-in
+    assert pick_microphone([iphone, DEVICES[2]], DEVICES[2]) == iphone
+    assert pick_microphone(DEVICES[2:], None) is None
 
 
 def test_callback_writes_every_channel_and_feeds_listeners() -> None:
@@ -137,18 +149,21 @@ def test_callback_writes_every_channel_and_feeds_listeners() -> None:
 
     changer._on_audio(indata, outdata, 512, None, None)  # bypass: plain microphone
     np.testing.assert_array_equal(outdata[:, 0], indata[:, 0])
+    np.testing.assert_array_equal(outdata[:, 1], -indata[:, 0])  # Mac apps: opposite phase
+    changer.stereo_mode = "same"
+    changer._on_audio(indata, outdata, 512, None, None)
     np.testing.assert_array_equal(outdata[:, 1], indata[:, 0])
 
     changer.semitones = 5
     changer._on_audio(indata, outdata, 512, None, None)
     assert np.abs(outdata).max() <= 1.0
-    assert len(got) == 2 and got[1][0].shape == (512, 1)
-    assert got[1][1] < got[0][1]  # the vocoder delay is subtracted from the mic time
+    assert len(got) == 3 and got[2][0].shape == (512, 1)
+    assert got[2][1] < got[1][1]  # the vocoder delay is subtracted from the mic time
 
     listener: Any = changer._listeners[0]
     changer.remove_listener(listener)
     changer._on_audio(indata, outdata, 512, None, None)
-    assert len(got) == 2
+    assert len(got) == 3
 
 
 def test_voice_source_feeds_the_recorder_and_detaches() -> None:
@@ -179,3 +194,70 @@ def test_change_voice_offline_keeps_length_without_delay() -> None:
     y = change_voice(x, 12, 0)
     assert len(y) == len(x) and f0(y) == pytest.approx(300, rel=0.03)
     assert change_voice(x, 0, 0) is not None
+
+
+def test_level_meter_scale_and_callback_level() -> None:
+    from faceswap.core.voice import level_to_meter
+
+    assert [level_to_meter(p) for p in (0.0, 0.001, 0.01, 0.1, 1.0, 2.0)] == [
+        0,
+        0,
+        33,
+        67,
+        100,
+        100,
+    ]
+    changer = VoiceChanger(devices=lambda: DEVICES)
+    loud = np.full((512, 1), 0.5, np.float32)
+    changer._on_audio(loud, np.zeros((512, 2), np.float32), 512, None, None)
+    assert changer.level == pytest.approx(0.5)
+    changer._on_audio(
+        np.zeros((512, 1), np.float32), np.zeros((512, 2), np.float32), 512, None, None
+    )
+    assert 0.0 < changer.level < 0.5  # falls back slowly
+    changer.stop()
+    assert changer.level == 0.0
+
+
+def test_start_sets_the_virtual_mic_to_full_volume(
+    mic_allowed: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sounddevice as sd
+
+    opened: list[dict[str, Any]] = []
+
+    class FakeStream:
+        latency = (0.1, 0.02)
+
+        def __init__(self, **kw: Any) -> None:
+            opened.append(kw)
+
+        def start(self) -> None: ...
+        def stop(self) -> None: ...
+        def close(self) -> None: ...
+
+    monkeypatch.setattr(sd, "Stream", FakeStream)
+    volumes: list[str] = []
+    changer = VoiceChanger(
+        devices=lambda: DEVICES,
+        input_device=lambda: DEVICES[0],
+        full_volume=lambda name: volumes.append(name) or True,
+    )
+    changer.start()
+    assert volumes == ["BlackHole 2ch"] and changer.is_running
+    assert opened[0]["device"] == (0, 2) and opened[0]["channels"] == (1, 2)
+    changer.stop()
+
+
+def test_fill_channels_modes() -> None:
+    from faceswap.core.voice import STEREO_MAC_APPS, STEREO_SAME, fill_channels
+
+    v = np.array([0.1, -0.2, 0.3], np.float32)
+    out = np.ones((3, 2), np.float32)
+    fill_channels(v, out, STEREO_MAC_APPS)
+    np.testing.assert_array_equal(out, np.stack([v, -v], axis=1))
+    fill_channels(v, out, STEREO_SAME)
+    np.testing.assert_array_equal(out, np.stack([v, v], axis=1))
+    mono = np.zeros((3, 1), np.float32)
+    fill_channels(v, mono, STEREO_MAC_APPS)
+    np.testing.assert_array_equal(mono[:, 0], v)

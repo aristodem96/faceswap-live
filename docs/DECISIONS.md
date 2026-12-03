@@ -608,3 +608,40 @@ the real .pkg): BlackHole 2ch 0.7.1 (.pkg, 103 KB, existential.audio, GPL-3.0) a
 - Checked on this Mac: both detected, rescan finds BlackHole, voice → BlackHole runs without
   dropouts (latency in 104 ms + vocoder 43 ms + out 21 ms). The admin-prompt install itself was
   not re-run (BlackHole was already installed via Homebrew); unit tests fake the commands.
+
+### D52. Set the virtual microphone to 100 % output volume (2026-12-03)
+User: with BlackHole picked as the microphone, FaceTime and WhatsApp got no sound at all, while
+the Test button and the level meter worked. Measured: a 3 kHz tone of 0.100 written to BlackHole
+came back as 0.0136 (-17.3 dB); CoreAudio reported BlackHole's output volume at 73 % scalar =
+-17.3 dB. The voice reached the call apps at about -50 dBFS and their noise suppression removed
+it. `core.audio_volume` (CoreAudio through ctypes: device name → `volm` / `mute` on the output
+scope) sets the virtual mic to 100 % and unmutes it on every voice start (logged); never raises.
+After that the loopback measured 1.00 (0 dB). The phase vocoder itself was checked on the user's
+microphone recording: level change -0.3 dB at pitch -10 / timbre -11.
+- Second cause (system log, `avconferenced`): during the call FaceTime used
+  `BuiltInMicrophoneDevice` although BlackHole was picked in its menu, and the built-in mic's
+  input volume was 30 % (FaceTime measured -54 dB RMS). Fix: the app now always reads the *real*
+  microphone (`pick_microphone`: the system input unless it is the virtual mic, then the built-in
+  one), for the voice changer, Test and recordings. So the user can make BlackHole the system
+  input and every call app that follows the system (FaceTime, WhatsApp) gets the changed voice.
+
+### D53. Opposite phase in the virtual mic's 2nd channel for Mac call apps (2026-12-03)
+User: in a live WhatsApp Web call in Safari with BlackHole as the microphone the other side heard
+nothing, while Test and the level meter worked. Found in the system log, during the call:
+1. Safari (WebKit GPU process, WhatsApp Web) asks for the "voice isolation" DSP; it cannot attach to
+   BlackHole (`ADM failed to negotiate 'ucfg'`, "Unsupportable configuration for DSP") and the
+   app falls back to the built-in mic (FaceTime too). Fix by the user: Control Center → Mic Mode
+   → Standard (once per app).
+2. Even then the uplink was silent. Apple's voice processing reports per node: `hwmic` (input)
+   -25 dB with a loud test phrase played into BlackHole, `ulout` (sent to the call) -105 dB. It
+   treats the 2 BlackHole channels as a microphone array and removes what both channels share.
+   Measured `ulout` per channel layout (same call, loud test phrase): identical -105 dB; ch1 only
+   -65…-86; ch2 only -35…-42; ch2 delayed 1/10 ms mostly -64…-90; **ch1 = voice, ch2 = -voice
+   -20…-22 dB**; the other side heard the phrase.
+- `core.voice.fill_channels`: "Safari / FaceTime" (default) = ch2 in opposite phase; "Chrome, Zoom, Discord" = same
+  voice in both channels, because apps that mix the channels to mono would cancel opposite
+  phase to silence (not measured yet). UI: "Call in: Safari / FaceTime (default) | Chrome, Zoom, Discord (if not heard)",
+  enabled (with Pitch, Timbre, Test) only while Change voice is on. Checked by the user in
+  Safari: only the default gives sound there. FaceTime is assumed to
+  behave like Safari (same Apple voice processing); not measured yet.
+- Help → Voice and Camera for Calls and the status bar mention Mic Mode → Standard.

@@ -28,9 +28,12 @@ Camera: OBS Studio (free) gives the "OBS Virtual Camera".
 
 Voice: BlackHole 2ch (free) gives a virtual microphone.
   1. Install BlackHole (button above; macOS asks for your password).
-  2. Here: tick "Change voice" (try "Test" first to hear yourself).
-  3. In the call app pick "BlackHole 2ch" as the microphone. Keep your real microphone as the
-     system input (System Settings → Sound → Input).
+  2. Here: tick "Change voice", set Pitch / Timbre ("Test" lets you hear yourself) and keep
+     "Call in: Safari / FaceTime" (switch to "Chrome, Zoom, Discord" only if you call from
+     there and the other side does not hear you).
+  3. In the call app pick "BlackHole 2ch" as the microphone.
+  4. Safari / FaceTime: during the call open Control Center → Mic Mode → Standard
+     (Voice Isolation does not work with a virtual microphone). Once per app.
 
 WhatsApp: call from web.whatsapp.com in Chrome (the Mac app shows black video).
 Use only your own face and voice, or those of people who agreed."""

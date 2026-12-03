@@ -132,8 +132,13 @@ The virtual camera always sends 30 fps (the newest frame is repeated) without th
    asks for your password. Manual way: `brew install --cask blackhole-2ch`, then restart the Mac.
 2. In FaceSwap Live move **Pitch** (higher/lower voice) and **Timbre** (the voice's "size";
    move both to sound like another person). **Test** records 3 seconds and plays them changed.
-3. Tick **Change voice** (works without the camera). In the call app choose the microphone
-   **BlackHole 2ch**; keep your real microphone as the system input.
+3. Tick **Change voice** (works without the camera) and keep **Call in: Safari / FaceTime**.
+   Switch to **Chrome, Zoom, Discord** only if you call from there and the other side does not
+   hear you (in Safari/FaceTime that option gives silence). Pitch, Timbre, Test and Call in are
+   active only while Change voice is on. In the call app choose the
+   microphone **BlackHole 2ch**.
+4. Safari / FaceTime: during the call open **Control Center → Mic Mode → Standard**
+   (Voice Isolation does not work with a virtual microphone; once per app).
 
 Adds ~45 ms to the voice (about the video's own delay). Help → **Voice and Camera for Calls…**
 shows these steps in the app. Use only your own voice or that of people who agreed.

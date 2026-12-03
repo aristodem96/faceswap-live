@@ -29,6 +29,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
+from faceswap.core.audio_volume import ensure_full_output_volume
 from faceswap.core.errors import FaceSwapError
 from faceswap.core.permissions import microphone_access
 
@@ -50,6 +51,48 @@ TIMBRE_RANGE = (-12, 12)  # semitones of the formant shift
 LIFTER_S = 0.0015  # cepstral envelope keeps quefrencies below 1.5 ms (F0 up to ~600 Hz)
 VIRTUAL_MIC_HINT = "BlackHole"
 BLACKHOLE_URL = "https://existential.audio/blackhole/"
+
+
+METER_FLOOR_DB = -60.0  # the level meter's empty end
+METER_DECAY = 0.85  # per 10.7 ms block: the meter falls ~20 dB in 0.3 s
+
+
+def level_to_meter(peak: float) -> int:
+    """Peak amplitude (0..1) → meter position 0..100 on a -60..0 dBFS scale."""
+    if peak <= 0.0:
+        return 0
+    db = 20.0 * math.log10(min(peak, 1.0))
+    return round(100.0 * max(0.0, 1.0 - db / METER_FLOOR_DB))
+
+
+# How the mono voice fills the virtual mic's 2 channels (DECISIONS D53). Apple's voice
+# processing (FaceTime, Safari / WebKit: WhatsApp Web) treats a 2-channel input as a microphone
+# array and removes what is identical in both channels: same voice in both = silence in the call
+# (-105 dB uplink, measured in Safari's log). Channel 2 in opposite phase passed at -20 dB. Apps
+# that mix the channels to mono (often Chrome) would cancel that, so they get identical channels.
+STEREO_MAC_APPS = "mac_apps"  # ch1 = voice, ch2 = -voice
+STEREO_SAME = "same"  # ch1 = ch2 = voice
+STEREO_MODES = (
+    (
+        STEREO_MAC_APPS,
+        "Safari / FaceTime (default)",
+        "Calls in Safari (e.g. WhatsApp Web) and FaceTime. Checked: the other side hears you.",
+    ),
+    (
+        STEREO_SAME,
+        "Chrome, Zoom, Discord (if not heard)",
+        "Only if you call from Chrome, Zoom or Discord and the other side does not hear you "
+        "with the default. Never for Safari or FaceTime: there it gives silence.",
+    ),
+)
+
+
+def fill_channels(voice: NDArray[np.float32], out: NDArray[np.float32], mode: str) -> None:
+    """Write the mono `voice` into `out` (frames, channels) according to `mode`."""
+    out[:, 0] = voice
+    if out.shape[1] > 1:
+        out[:, 1] = -voice if mode == STEREO_MAC_APPS else voice
+        out[:, 2:] = 0.0
 
 
 class VoiceError(FaceSwapError):
@@ -171,6 +214,29 @@ def find_virtual_mic(devices: Sequence[AudioDevice], name: str = "") -> AudioDev
     return next((d for d in outputs if VIRTUAL_MIC_HINT.lower() in d.name.lower()), None)
 
 
+def is_virtual(device: AudioDevice) -> bool:
+    return VIRTUAL_MIC_HINT.lower() in device.name.lower()
+
+
+def pick_microphone(
+    devices: Sequence[AudioDevice], default: AudioDevice | None
+) -> AudioDevice | None:
+    """The real microphone: the system input unless it is the virtual mic (then the built-in
+    one, else the first other input). Lets the user make BlackHole the system input, so call
+    apps that follow it (FaceTime, WhatsApp) get the changed voice without picking (D52)."""
+    if default is not None and default.inputs > 0 and not is_virtual(default):
+        return default
+    inputs = [d for d in devices if d.inputs > 0 and not is_virtual(d)]
+    built_in = next(
+        (d for d in inputs if "macbook" in d.name.lower() or "built-in" in d.name.lower()), None
+    )
+    return built_in or (inputs[0] if inputs else None)
+
+
+def real_microphone() -> AudioDevice | None:
+    return pick_microphone(list_audio_devices(), default_input_device())
+
+
 def default_input_device() -> AudioDevice | None:
     import sounddevice as sd
 
@@ -202,19 +268,23 @@ class VoiceChanger:
         *,
         sample_rate: int = SAMPLE_RATE,
         devices: Callable[[], list[AudioDevice]] = list_audio_devices,
-        input_device: Callable[[], AudioDevice | None] = default_input_device,
+        input_device: Callable[[], AudioDevice | None] = real_microphone,
+        full_volume: Callable[[str], bool] = ensure_full_output_volume,
     ) -> None:
         self.sample_rate = sample_rate
         self.shifter = PitchShifter(sample_rate)
         self.output_name = output_name
+        self.stereo_mode = STEREO_MAC_APPS
         self.output: AudioDevice | None = None
         self._devices = devices
         self._input_device = input_device
+        self._full_volume = full_volume
         self._stream: Any = None
         self._listeners: tuple[VoiceListener, ...] = ()
         self._lock = threading.Lock()
         self._out_channels = 1
         self.status_errors = 0
+        self.level = 0.0  # peak of what goes to the virtual mic, with decay (level meter)
         self._was_active = False
         self._in_latency = 0.0
 
@@ -262,15 +332,14 @@ class VoiceChanger:
                 "See Help → Voice and Camera for Calls…"
             )
         mic = self._input_device()
-        if mic is None:
-            raise VoiceError("No microphone found.")
-        if mic.name == output.name:
-            raise VoiceError(
-                f"The system microphone is {mic.name}: pick your real microphone in System "
-                "Settings → Sound → Input (call apps pick BlackHole, not the system)."
-            )
+        if mic is None or is_virtual(mic):
+            raise VoiceError("No real microphone found (only the virtual one).")
         import sounddevice as sd
 
+        # BlackHole has its own output volume: below 100 % call apps get a quieter voice (at
+        # 73 % = -17 dB they heard nothing, D52), so it is set to 100 % on every start.
+        if self._full_volume(output.name):
+            logger.info("Set %s output volume to 100%%", output.name)
         self._out_channels = min(2, output.outputs)
         self.shifter.reset()
         try:
@@ -297,6 +366,7 @@ class VoiceChanger:
 
     def stop(self) -> None:
         stream, self._stream = self._stream, None
+        self.level = 0.0
         if stream is None:
             return
         try:
@@ -321,7 +391,9 @@ class VoiceChanger:
                 shifter.reset()  # a later change starts from silence, not stale audio
             voice = mono
         self._was_active = active
-        outdata[:] = voice[:, None]
+        fill_channels(voice, outdata, self.stereo_mode)
+        peak = float(np.abs(voice).max()) if len(voice) else 0.0
+        self.level = max(peak, self.level * METER_DECAY)
         listeners = self._listeners
         if listeners:
             delay = shifter.latency if active else 0
@@ -350,15 +422,20 @@ def change_voice(
 
 
 def preview_voice(semitones: float, timbre: float, seconds: float = PREVIEW_S) -> None:
-    """Record `seconds` from the default microphone, then play it changed on the default output
+    """Record `seconds` from the real microphone, then play it changed on the default output
     (the speakers: no feedback loop, unlike live monitoring). Blocking; run in a thread."""
     if microphone_access().blocked:
         raise VoiceError("No access to the microphone (System Settings → Privacy & Security).")
     import sounddevice as sd
 
     try:
+        mic = real_microphone()
         recorded = sd.rec(
-            int(seconds * SAMPLE_RATE), samplerate=SAMPLE_RATE, channels=1, dtype="float32"
+            int(seconds * SAMPLE_RATE),
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            device=mic.index if mic is not None else None,
         )
         sd.wait()
         sd.play(change_voice(recorded[:, 0], semitones, timbre), SAMPLE_RATE)

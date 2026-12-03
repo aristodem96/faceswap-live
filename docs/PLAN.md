@@ -124,6 +124,9 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Recording takes the changed voice while it runs, in sync
 - [x] Help → Voice and Camera for Calls… (OBS + BlackHole setup)
 - [x] Offer to install BlackHole / OBS when missing, after consent (SHA256, admin prompt) (D51)
+- [x] Level meter next to "Change voice"; BlackHole output volume forced to 100 % (D52)
+- [x] WhatsApp/FaceTime silence fixed: opposite-phase 2nd channel + Mic Mode Standard (D53)
+- [ ] Check FaceTime with "Safari / FaceTime" and Chrome with "Chrome, Zoom, Discord"
 - [ ] Check by the user: Test button, then a real call with BlackHole as the microphone
 - [ ] Next milestone: a specific person's voice (RVC spike: latency and FPS cost on the M3 Pro)
 
