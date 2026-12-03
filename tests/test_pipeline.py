@@ -326,9 +326,9 @@ def test_oval_mask_skips_landmarks() -> None:
     assert landmarker.calls == 0 and "landmarks" not in result.timings_ms
 
 
-def test_removed_mask_shape_in_config_falls_back_to_outline() -> None:
+def test_removed_mask_shape_in_config_falls_back_to_oval() -> None:
     config = AppConfig(mask_shape="square")  # saved by an older version
-    assert pipeline_settings(config, make_source()).mask_shape == "outline"
+    assert pipeline_settings(config, make_source()).mask_shape == "oval"
 
 
 def run_mouth(mask_shape: str, mouth: bool) -> tuple[Any, FakeLandmarker]:
@@ -372,3 +372,94 @@ def test_mouth_settings_from_config_percent() -> None:
     assert settings.mouth_mask and settings.mouth_size == 1.5
     assert settings.mouth_feather == 0.5  # clamped
     assert pipeline_settings(AppConfig(mouth_mask_size=10), None).mouth_size == 1.0
+
+
+def run_with_enhancer(enhancer: LazyModel[Any] | None, strength: float = 1.0) -> Any:
+    pipeline = Pipeline(
+        LatestSlot(),
+        LatestSlot(),
+        detector=ready(FakeDetector()),
+        swapper=ready(FakeSwapper()),
+        settings=PipelineSettings(
+            detect_faces=True,
+            swap=True,
+            source=make_source(),
+            enhancer=enhancer,
+            enhance_strength=strength,
+        ),
+    )
+    result = pipeline.process(frame())
+    assert result is not None
+    return result
+
+
+def test_enhancer_runs_after_swap_when_enabled() -> None:
+    from tests.test_enhancer import WhiteEnhancer
+
+    enhancer = WhiteEnhancer(64)
+    result = run_with_enhancer(ready(enhancer))
+    assert enhancer.calls == 1 and "enhance" in result.timings_ms
+    zero = WhiteEnhancer(64)
+    result = run_with_enhancer(ready(zero), strength=0.0)
+    assert zero.calls == 0 and "enhance" not in result.timings_ms
+
+
+def test_swap_goes_on_while_enhancer_loads_or_failed() -> None:
+    import threading
+
+    gate = threading.Event()
+
+    def slow() -> Any:
+        gate.wait(5)
+        raise ModelNotFoundError("Missing model file(s): gpen_bfr_256.onnx")
+
+    loading: LazyModel[Any] = LazyModel("enh", slow)
+    loading.get()  # start loading
+    result = run_with_enhancer(loading)
+    assert int(result.image.max()) == 255 and "enhance" not in result.timings_ms
+    assert result.status == "Loading face enhancer…"
+    gate.set()
+    loading.wait(5)
+    result = run_with_enhancer(loading)
+    assert result.status == "Face enhancer unavailable" and int(result.image.max()) == 255
+
+
+def test_enhance_strength_from_config() -> None:
+    settings = pipeline_settings(AppConfig(enhance_strength=40), make_source())
+    assert settings.enhance_strength == 0.4 and settings.enhancer is None
+
+
+def test_running_pipeline_enhances_in_own_stage_only_when_parallel() -> None:
+    from tests.test_enhancer import WhiteEnhancer
+
+    for parallel in (True, False):
+        results: list[ProcessedFrame] = []
+        inp: LatestSlot[CapturedFrame] = LatestSlot()
+        enhancer = WhiteEnhancer(64)
+        pipeline = Pipeline(
+            inp,
+            LatestSlot(),
+            results.append,
+            detector=ready(FakeDetector()),
+            swapper=ready(FakeSwapper()),
+            settings=PipelineSettings(
+                detect_faces=True,
+                swap=True,
+                source=make_source(),
+                enhancer=ready(enhancer),
+                enhance_parallel=parallel,
+            ),
+        )
+        pipeline.start()
+        try:
+            for seq in range(1, 11):
+                inp.put(CapturedFrame(seq, seq * 10_000_000, frame().image))
+                time.sleep(0.01)
+            assert wait_until(lambda r=results: len(r) >= 3)  # type: ignore[misc]
+        finally:
+            pipeline.stop()
+        assert enhancer.calls >= 3 and all("enhance" in r.timings_ms for r in results)
+        # Own stage → it waited in the enhance queue; same unit → ran right after the swap.
+        assert all(("enh wait" in r.timings_ms) is parallel for r in results)
+        seqs = [r.seq for r in results]
+        assert seqs == sorted(seqs)

@@ -2,6 +2,7 @@
 
 FP16 on CoreML GPU: 56 ms vs 66 ms per face, identical identity score and ≤1/255 pixel
 difference on sample faces (DECISIONS D20). Inputs/outputs stay FP32, so code is unchanged.
+The app and scripts/download_models.py build it automatically after downloading inswapper.
 
 Usage: uv run python scripts/convert_fp16.py [--force]
 """
@@ -12,11 +13,9 @@ import argparse
 import hashlib
 import sys
 import time
-from pathlib import Path
 
-PROJECT_DIR = Path(__file__).resolve().parent.parent
-SRC = PROJECT_DIR / "models" / "inswapper_128.onnx"
-DST = PROJECT_DIR / "models" / "inswapper_128_fp16.onnx"
+from faceswap.core.model_catalog import INSWAPPER_FP16, INSWAPPER_FP32, build_inswapper_fp16
+from faceswap.core.models import default_models_dir
 
 
 def main() -> int:
@@ -26,27 +25,19 @@ def main() -> int:
     parser.add_argument("--force", action="store_true", help="overwrite an existing FP16 model")
     args = parser.parse_args()
 
-    if not SRC.is_file():
-        print(f"{SRC} not found. Run: uv run python scripts/download_models.py", file=sys.stderr)
+    models = default_models_dir()
+    if not (models / INSWAPPER_FP32).is_file():
+        print(f"{INSWAPPER_FP32} not found. Run: uv run python scripts/download_models.py")
         return 1
-    if DST.exists() and not args.force:
-        print(f"{DST.name} already exists (use --force to rebuild).")
+    if (models / INSWAPPER_FP16).exists() and not args.force:
+        print(f"{INSWAPPER_FP16} already exists (use --force to rebuild).")
         return 0
-
-    import onnx
-    from onnxruntime.transformers.float16 import convert_float_to_float16
-
     t0 = time.perf_counter()
-    model = onnx.load(str(SRC))
-    model16 = convert_float_to_float16(model, keep_io_types=True)
-    tmp = DST.with_suffix(".onnx.tmp")
-    onnx.save(model16, str(tmp))
-    tmp.replace(DST)
-    digest = hashlib.sha256(DST.read_bytes()).hexdigest()
-    print(
-        f"Wrote {DST.relative_to(PROJECT_DIR)} ({DST.stat().st_size / 1e6:.0f} MB) in "
-        f"{time.perf_counter() - t0:.1f}s, sha256={digest}"
-    )
+    dst = build_inswapper_fp16(models, force=True)
+    assert dst is not None
+    digest = hashlib.sha256(dst.read_bytes()).hexdigest()
+    print(f"Wrote {dst} ({dst.stat().st_size / 1e6:.0f} MB) in {time.perf_counter() - t0:.1f}s")
+    print(f"sha256={digest}")
     return 0
 
 

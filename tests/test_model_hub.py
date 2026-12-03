@@ -45,3 +45,29 @@ def test_fixed_models_override_choice(tmp_path: Path) -> None:
     fixed: LazyModel[FakeSwapper] = LazyModel("sw", FakeSwapper)
     h = hub(tmp_path, swapper=fixed)
     assert h.swappers("anything", "smooth") == [fixed]
+
+
+def test_enhancer_placement_per_mode(tmp_path: Path) -> None:
+    hub = ModelHub(tmp_path, det_size=320, det_thresh=0.5)
+    assert hub.enhancer_units("off", "low_latency") is None
+    # GPEN runs on the Neural Engine next to the GPU swap; the detector moves to the GPU.
+    assert hub.enhancer_units("gpen_bfr_256", "low_latency") == "CPUAndNeuralEngine"
+    assert hub.detector_device("low_latency", "gpen_bfr_256") == "gpu"
+    assert hub.detector_device("low_latency") == "ane"
+    # GFPGAN is too slow on the ANE: GPU, detector stays on the ANE.
+    assert hub.enhancer_units("gfpgan_1.4", "low_latency") == "CPUAndGPU"
+    assert hub.detector_device("low_latency", "gfpgan_1.4") == "ane"
+    # Smooth: GPEN replaces the ANE swap worker (same layout as low_latency + GPEN).
+    assert hub.enhancer_units("gpen_bfr_256", "smooth") == "CPUAndNeuralEngine"
+    assert hub.detector_device("smooth", "gpen_bfr_256") == "gpu"
+    assert hub.swap_units("smooth") == ("CPUAndGPU", "CPUAndNeuralEngine")
+    assert hub.swap_units("smooth", "gpen_bfr_256") == ("CPUAndGPU",)
+    assert hub.swap_units("smooth", "gfpgan_1.4") == ("CPUAndGPU", "CPUAndNeuralEngine")
+    assert hub.swap_units("low_latency", "gpen_bfr_256") == ("CPUAndGPU",)
+    assert hub.enhancer("gpen_bfr_256", "low_latency") is None  # file missing in tmp_path
+    (tmp_path / "gpen_bfr_256.onnx").write_bytes(b"x")
+    lazy = hub.enhancer("gpen_bfr_256", "low_latency")
+    assert lazy is not None and lazy is hub.enhancer("gpen_bfr_256", "low_latency")
+    assert lazy is hub.enhancer("gpen_bfr_256", "smooth")  # same ANE session in both modes
+    hub.reset()
+    assert hub.enhancer("gpen_bfr_256", "low_latency") is not lazy

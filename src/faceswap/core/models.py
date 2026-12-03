@@ -21,7 +21,25 @@ LoadState = Literal["idle", "loading", "ready", "failed"]
 
 # src/faceswap/core/models.py -> project root (the package is installed in editable mode).
 PROJECT_DIR = Path(__file__).resolve().parents[3]
-DOWNLOAD_HINT = "Run: uv run python scripts/download_models.py"
+DOWNLOAD_HINT = "Restart the app to download it, or run: uv run python scripts/download_models.py"
+
+
+_INSIGHTFACE_IMPORT_LOCK = threading.Lock()
+
+
+def import_insightface() -> None:
+    """Import the insightface submodules we use, one thread at a time.
+
+    Models load in parallel threads; two threads importing insightface's (mutually importing)
+    submodules at the same moment can trip Python's import deadlock detection
+    (`_DeadlockError`), which failed the detector/landmarks load at random. Once imported, the
+    modules are cached and this is a no-op.
+    """
+    with _INSIGHTFACE_IMPORT_LOCK:
+        import insightface.app
+        import insightface.app.common
+        import insightface.model_zoo
+        import insightface.model_zoo.arcface_onnx  # noqa: F401
 
 
 def default_models_dir() -> Path:

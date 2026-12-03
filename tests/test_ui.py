@@ -396,3 +396,73 @@ def test_swap_switch_segments(qapp: QApplication) -> None:
     assert not switch.swapped_button.isChecked() and seen == [False]
     switch.toggle()
     assert switch.isChecked() and seen == [False, True]
+
+
+def test_download_dialog_success_failure_and_cancel(
+    qapp: QApplication, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    from faceswap.core.model_catalog import MANIFEST, DownloadCancelled, DownloadError
+    from faceswap.ui.download_dialog import download_models
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    spec = MANIFEST["gpen_bfr_256"]
+
+    def ok(specs: Any, models_dir: Any, progress: Any, cancel: Any) -> None:
+        progress(spec, spec.size // 2, spec.size)
+        (models_dir / spec.filename).write_bytes(b"x")
+
+    assert download_models(None, [spec], tmp_path, installer=ok)
+    assert (tmp_path / spec.filename).exists() and shown == []
+
+    def broken(*_a: Any) -> None:
+        raise DownloadError("network down")
+
+    assert not download_models(None, [spec], tmp_path, installer=broken)
+    assert shown == ["network down"]
+
+    def cancelled(*_a: Any) -> None:
+        raise DownloadCancelled("cancelled")
+
+    assert not download_models(None, [spec], tmp_path, installer=cancelled)
+    assert shown == ["network down"]  # cancelling is not an error
+
+
+def test_enhancer_not_downloaded_asks_first(
+    qapp: QApplication, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import faceswap.ui.main_window as mw
+
+    asked: list[str] = []
+    monkeypatch.setattr(mw, "confirm_download", lambda _p, specs, _r: asked.append(specs[0].name))
+    window = make_window(FakeCamera(), config=AppConfig(models_dir=str(tmp_path)))
+    index = window.enhance_combo.findData("gpen_bfr_256")
+    assert "download" in window.enhance_combo.itemText(index)
+    assert not window.enhance_slider.isEnabled()  # enhancer off
+
+    window.enhance_combo.setCurrentIndex(index)  # declined (confirm returns None)
+    assert asked == ["gpen_bfr_256"] and window.config.enhancer == "off"
+    assert window.enhance_combo.currentData() == "off"
+    assert window._pipeline_settings().enhancer is None
+
+    downloads: list[str] = []
+
+    def fake_download(_p: Any, specs: Any, models_dir: Any) -> bool:
+        downloads.append(specs[0].name)
+        (models_dir / specs[0].filename).write_bytes(b"not a real model")
+        return True
+
+    monkeypatch.setattr(mw, "confirm_download", lambda *_a: True)
+    monkeypatch.setattr(mw, "download_models", fake_download)
+    monkeypatch.setattr(mw.QMessageBox, "warning", lambda *a, **k: None)  # fake file fails
+    window.enhance_combo.setCurrentIndex(index)
+    assert downloads == ["gpen_bfr_256"] and window.config.enhancer == "gpen_bfr_256"
+    assert window.enhance_combo.currentData() == "gpen_bfr_256"
+    assert "download" not in window.enhance_combo.currentText()
+    assert window.enhance_slider.isEnabled()
+    assert window._pipeline_settings().enhancer is not None
+    window.enhance_slider.setValue(40)
+    assert window._pipeline_settings().enhance_strength == 0.4
+    window.close()

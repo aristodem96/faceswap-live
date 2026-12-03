@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+import hashlib
+import threading
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from faceswap.core.model_catalog import (
+    INSWAPPER_FP16,
+    INSWAPPER_FP32,
+    MANIFEST,
+    DownloadCancelled,
+    DownloadError,
+    ModelSpec,
+    install,
+    install_all,
+    is_installed,
+    missing_required,
+)
+
+
+def local_spec(tmp_path: Path, payload: bytes, *, kind: str = "file", name: str = "toy",
+               sha: str | None = "auto", filename: str = "toy.onnx") -> ModelSpec:  # fmt: skip
+    src = tmp_path / "server" / filename
+    src.parent.mkdir(exist_ok=True)
+    src.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest() if sha == "auto" else sha
+    expected = (filename,) if kind == "file" else (f"{name}/a.onnx",)
+    return ModelSpec(name, src.as_uri(), len(payload), digest, kind, expected, "test license")
+
+
+def test_missing_required(tmp_path: Path) -> None:
+    assert [s.name for s in missing_required(tmp_path)] == ["buffalo_l", "inswapper_128"]
+    for f in MANIFEST["buffalo_l"].expected_files:
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_bytes(b"x")
+    (tmp_path / INSWAPPER_FP16).write_bytes(b"x")  # FP16 alone is enough
+    assert missing_required(tmp_path) == []
+
+
+def test_install_file_verifies_and_reports_progress(tmp_path: Path) -> None:
+    spec = local_spec(tmp_path, b"model-bytes" * 1000)
+    models = tmp_path / "models"
+    seen: list[tuple[int, int]] = []
+    digest = install(spec, models, lambda done, total: seen.append((done, total)))
+    assert digest == spec.sha256 and is_installed(spec, models)
+    assert seen[-1] == (spec.size, spec.size)
+    assert not any(p.name.startswith(".download-") for p in models.iterdir())
+
+
+def test_install_rejects_bad_hash_and_size(tmp_path: Path) -> None:
+    models = tmp_path / "models"
+    with pytest.raises(DownloadError, match="SHA256"):
+        install(local_spec(tmp_path, b"abc", sha="0" * 64), models)
+    spec = local_spec(tmp_path, b"abc")
+    wrong_size = ModelSpec(spec.name, spec.url, 99, None, "file", spec.expected_files, "")
+    with pytest.raises(DownloadError, match="expected 99"):
+        install(wrong_size, models)
+    assert not is_installed(spec, models)
+
+
+def test_install_can_be_cancelled(tmp_path: Path) -> None:
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(DownloadCancelled):
+        install(local_spec(tmp_path, b"x" * 10), tmp_path / "models", cancel=cancel)
+
+
+def test_install_zip_and_refuse_zip_slip(tmp_path: Path) -> None:
+    archive = tmp_path / "pack.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("pack/a.onnx", b"a")
+    spec = local_spec(tmp_path, archive.read_bytes(), kind="zip", name="pack", filename="p.zip")
+    models = tmp_path / "models"
+    install(spec, models)
+    assert (models / "pack" / "a.onnx").read_bytes() == b"a"
+
+    evil = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil, "w") as zf:
+        zf.writestr("../escape.onnx", b"x")
+    bad = local_spec(tmp_path, evil.read_bytes(), kind="zip", name="evil", filename="e.zip")
+    with pytest.raises(DownloadError, match="unsafe"):
+        install(bad, models)
+    assert not (tmp_path / "escape.onnx").exists()
+
+
+def test_install_all_skips_installed(tmp_path: Path) -> None:
+    a = local_spec(tmp_path, b"aaa", name="a", filename="a.onnx")
+    b = local_spec(tmp_path, b"bbbb", name="b", filename="b.onnx")
+    models = tmp_path / "models"
+    install(a, models)
+    seen: list[str] = []
+    install_all([a, b], models, lambda spec, done, total: seen.append(spec.name))
+    assert set(seen) == {"b"} and is_installed(b, models)
+
+
+def test_manifest_names_match_enhancer_ids() -> None:
+    from faceswap.core.enhancer import ENHANCERS
+
+    for info in ENHANCERS:
+        assert info.file in MANIFEST[info.id].expected_files
+    assert MANIFEST["inswapper_128"].expected_files == (INSWAPPER_FP32,)

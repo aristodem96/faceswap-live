@@ -15,7 +15,7 @@ from faceswap.core.align import align_face
 from faceswap.core.detector import MODEL_PACK, DetectedFace, Detector
 from faceswap.core.errors import ImageReadError, ModelLoadError, NoFaceFoundError
 from faceswap.core.face_finder import ROI_SCALE, roi_box, shifted
-from faceswap.core.models import LazyModel, require_files
+from faceswap.core.models import LazyModel, import_insightface, require_files
 from faceswap.core.tracker import IOU_MATCH, iou
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,8 @@ class FaceEmbedder:
     def __init__(self, pack_dir: Path) -> None:
         require_files(pack_dir, [RECOGNITION_MODEL])
         import onnxruntime as ort
+
+        import_insightface()
         from insightface.model_zoo.arcface_onnx import ArcFaceONNX
 
         path = pack_dir / RECOGNITION_MODEL

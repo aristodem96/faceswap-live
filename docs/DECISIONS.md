@@ -24,6 +24,8 @@ drawing on the frame with OpenCV (simpler, but leaks into outputs).
 `scripts/download_models.py` with a SHA256 manifest, run only after user confirmation; code checks
 files exist before constructing insightface objects (FaceAnalysis would otherwise auto-download
 `buffalo_l`). — Alternative: rely on insightface auto-download (unverified, silent, against project rules).
+Since D32 the app can download too, but only after the user clicks "Download" in a dialog that
+names the file, source, size and license.
 
 ### D6. Config file in `~/Library/Application Support/FaceSwapLive/config.json` (2026-12-03)
 — Standard macOS location, not inside the repo (never committed). — Alternative: `./config.json` in
@@ -264,3 +266,91 @@ UI has "Keep my mouth" + Size/Edge sliders, applied live.
   off for the whole output (preview and, from M8, the virtual camera): the point is to show the
   real face in a call. Keys: 1-9 select a face AND switch to Swapped; 0 toggles. Space was not
   used: it would also press the focused button.
+
+### D31. Face enhancer: GPEN-BFR-256 / GFPGAN 1.4, separate stage on the Neural Engine (2026-12-03)
+Models (user's choice; ONNX exports from facefusion-assets models-3.0.0): GPEN-BFR-256 (76 MB,
+256 px) and GFPGAN 1.4 (340 MB, 512 px). CodeFormer and GPEN-512 not taken (slower, CodeFormer
+alters identity more). Both: FFHQ 5-point alignment, RGB [-1, 1]. The old GPEN export lists all
+weights as graph inputs; they are removed in memory at load so ORT treats them as constants.
+- Applied after paste-back on an FFHQ crop of the swapped frame, blended only inside the swap mask
+  (ears/hair/background and a kept mouth untouched) × "strength" (default 70 %): enhancers pull
+  the face toward a generic one (ArcFace to source: swap 0.82, GPEN 0.77, GFPGAN 0.73 at 100 %).
+- CoreML: GFPGAN is one partition (115 ms GPU, 610 ms ANE). GPEN splits into 13 partitions
+  (6-D reshapes in upfirdn2d, ConvTranspose with dynamic weights): ~50 ms GPU, 58 ms ANE; graph
+  surgery would save ≤10 ms (profiled), not done.
+- GPEN on the ANE runs concurrently with inswapper on the GPU almost without slowing either
+  (17.6 + 16.3 /s). So with an ANE enhancer it is a separate pipeline stage (own worker) and the
+  detector moves ANE → GPU; with a GPU enhancer it runs right after the swap in the same worker
+  (a separate stage there only adds contention: GFPGAN 4.7 → 3.4 fps). GPU vs ANE output differs
+  by ≤ 1/255.
+
+| Low latency mode, 1 face, synthetic 720p | fps | latency p50 |
+|---|---|---|
+| no enhancer | 17.1 | 90 ms |
+| GPEN on GPU, after the swap | 8.6 | 149 ms |
+| GPEN on the Neural Engine, own stage (used) | 14.3 | 214 ms |
+| GFPGAN on GPU, after the swap | 4.7 | 244 ms |
+
+Enhancement is off by default; it is a quality option (recording, still-ish scenes), not for
+lip-synced calls.
+
+### D32. In-app model download with explicit consent (2026-12-03)
+User request: when a model is missing the app should say so and download it. The manifest and the
+SHA256-verified installer moved from the script to `core/model_catalog.py` (the script is a thin
+CLI now). On startup, missing required models (buffalo_l, inswapper) → a dialog lists file,
+source URL, size and license; nothing is fetched until "Download" is clicked; progress dialog with
+Cancel; after download the FP16 inswapper is built locally and models are reloaded. Enhancers not
+yet downloaded are listed as "GPEN 256 (download 76 MB)" and ask the same way when selected.
+Declining keeps the previous behaviour (clear error, app keeps working).
+
+### D33. Serialize insightface imports in loader threads (2026-12-03)
+Bug found by a smoke start: the detector and the landmarks model load in parallel threads and both
+import insightface submodules; Python's import machinery raised `_DeadlockError` at random, so a
+model failed to load. `core.models.import_insightface()` imports them under one lock before any
+loader uses insightface (a no-op once imported).
+
+### D34. Oval is the default blend mask (2026-12-03)
+User test with the mouth mask and GPEN on: "Face outline" leaves a visible cut along the jaw
+against the neck and keeps the user's own face shape, so the swap reads weaker; the oval looks
+better. Oval is now the default and listed first; the outline stays as an option. Existing user
+configs keep their saved choice.
+
+Enhancer cost confirmed by the user (Low latency, 720p): Off ~21 fps, GPEN 256 ~12–13 fps,
+GFPGAN 1.4 ~6 fps. Strength is free (blend only, ~1.9 ms per face at any value). Advice in the
+UI: GPEN or Off for live calls, GFPGAN for recordings.
+
+### D35. GPEN takes the Neural Engine in Smooth mode too (2026-12-03)
+Smooth + GPEN ran GPEN on the GPU right after the swap (user: 11.8 fps, 268 ms; swap 64 +
+enhance 50 ms in series). Now, as in Low latency, GPEN runs as its own stage on the ANE, the ANE
+swap worker is dropped (`ModelHub.swap_units`) and the detector moves to the GPU, so with GPEN both
+modes share one layout. Live result in Low latency + GPEN: 12.5 fps, 266 ms. The ceiling is GPEN
+itself (~75 ms per frame on the ANE under load); GFPGAN stays on the GPU in series.
+
+### D36. Speeding up the enhancer: tried, nothing kept (2026-12-03)
+User asked to try making GPEN faster before committing M7. GPEN on the ANE, synthetic benchmark,
+app closed:
+
+| Detector with GPEN on ANE | fps  | latency p50 |
+|---------------------------|------|-------------|
+| GPU (kept)                | 14.2 | 217 ms      |
+| CPU                       | 9.6  | 309 ms (CPU parts of CoreML partitions starve; GPEN 99 ms) |
+| ANE                       | 11.2 | 221 ms (shares the ANE with GPEN; GPEN 89 ms) |
+
+"Fast" enhance: run the model on every 2nd frame per face and add its last correction
+(enhanced − input in the FFHQ-aligned crop) in between. Numbers looked good (GPEN 14.3 → 15.9 fps,
+215 → 150 ms; GFPGAN 4.7 → 7.3 fps), but live the user saw it as worse, "frame by frame": the
+output alternates real and approximated enhancement and the stage time alternates 70 / 2 ms, so
+frames arrive unevenly. **Rejected and removed.** The limit stays GPEN itself (~70 ms per frame on
+the ANE); for calls the advice is Enhance Off, enhancers are for recordings.
+
+### D37. Outline mask: forehead capped by a large ellipse (2026-12-03)
+User: with "Face outline" the swapped forehead sticks out at the top. Cause: the forehead part of
+the outline is the brows raised by 0.5 × (brows − chin), i.e. up to the hairline, joined by a
+convex hull into a wide flat top; it covered the hair and, with the head turned, ran past the far
+temple onto the background (confirmed by drawing both masks on insightface's t1.jpg). Fix: the
+outline mask is multiplied (min) by `swapper.forehead_limit`, a soft ellipse in crop space (center
+64,80 @128, axes 46×62, top at y=18 vs the oval's 24). It is never tighter than the oval mask, so
+the jaw/cheek part of the outline is unchanged and only the forehead corners go. A first try that
+switched to the ellipse only above the eyes left a visible kink at the far temple; one ellipse
+gives a smooth edge. Also `MASK_SHAPES` now lists oval first, so an unknown saved shape falls back
+to oval (the default since D34).

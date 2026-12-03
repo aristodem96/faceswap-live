@@ -21,7 +21,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from faceswap.core.errors import ModelLoadError
-from faceswap.core.models import LazyModel, require_files
+from faceswap.core.models import LazyModel, import_insightface, require_files
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,7 @@ class FaceDetector:
         if det_size % 32 != 0 or det_size <= 0:
             raise ValueError(f"det_size must be a positive multiple of 32, got {det_size}")
         require_files(model_dir, [DETECTION_MODEL])
+        import_insightface()
         from insightface.app import FaceAnalysis  # heavy import, keep it local
 
         t0 = time.perf_counter()

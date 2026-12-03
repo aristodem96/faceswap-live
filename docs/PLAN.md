@@ -76,9 +76,11 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Visual check: gallery, hotkeys, restore after restart (2026-12-03)
 
 ## M7 — Enhancement (GFPGAN / CodeFormer ONNX)
-- [ ] Choose model(s), add to manifest — **ask before downloading**
-- [ ] `core/enhancer.py`: enhance face ROI only, toggle, blend strength
-- [ ] Enhancement timing in overlay; measure FPS impact
+- [x] Choose model(s), add to manifest — **ask before downloading** (GPEN-BFR-256, GFPGAN 1.4)
+- [x] `core/enhancer.py`: enhance face ROI only, toggle, blend strength (D31)
+- [x] Enhancement timing in overlay; measure FPS impact (D31 table)
+- [x] Missing models: the app asks (file, source, size, license) and downloads with progress (D32)
+- [x] Visual check: enhancer quality/strength, FPS, download dialog
 
 ## M8 — Virtual camera
 - [ ] `output/virtual_cam.py`: pyvirtualcam sink on its own thread, RGB conversion, fixed FPS
@@ -114,3 +116,7 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
   FutureWarning from insightface's `estimate_norm` is gone (D21).
 - OpenCV prints a harmless "out device of bound" line to stderr when probing; it bypasses
   `cv2.utils.logging` (native AVFoundation backend output).
+- M7 live (user, 720p, Enhance Off → GPEN 256 → GFPGAN 1.4): Smooth ~21 → ~12 → ~6 fps; Low
+  latency ~17–18 fps with Off. GPEN (~70 ms on the ANE) is the ceiling; strength costs nothing.
+  "Fast" enhance on every 2nd frame looked choppy live and was dropped (D36). Oval is the default
+  mask (D34); outline forehead capped (D37).

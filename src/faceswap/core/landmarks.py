@@ -20,7 +20,7 @@ from numpy.typing import NDArray
 
 from faceswap.core.detector import MODEL_PACK, Provider, detector_providers
 from faceswap.core.errors import ModelLoadError
-from faceswap.core.models import LazyModel, require_files
+from faceswap.core.models import LazyModel, import_insightface, require_files
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,7 @@ class Landmarker(Protocol):
 class FaceLandmarker:
     def __init__(self, pack_dir: Path, *, providers: tuple[Provider, ...]) -> None:
         require_files(pack_dir, [LANDMARK_MODEL])
+        import_insightface()
         from insightface.model_zoo import get_model
 
         t0 = time.perf_counter()

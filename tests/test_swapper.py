@@ -16,6 +16,7 @@ from faceswap.core.swapper import (
     InswapperSwapper,
     crop_roi,
     face_mask,
+    forehead_limit,
     paste_back,
     swap_face,
 )
@@ -32,6 +33,17 @@ def test_face_mask_is_soft_elliptical_and_zero_at_border() -> None:
     assert 0.0 < mask[74, 18] < 1.0  # feathered cheek edge
     assert face_mask(128) is mask  # computed once
     assert face_mask(256).shape == (256, 256)
+
+
+def test_forehead_limit_trims_only_forehead_corners() -> None:
+    limit = forehead_limit(128)
+    assert limit.shape == (128, 128) and limit.dtype == np.float32
+    assert forehead_limit(128) is limit  # computed once
+    for x, y in template(128):  # eyes, nose, mouth corners: no limit
+        assert limit[round(y), round(x)] == pytest.approx(1.0, abs=1e-3)
+    assert (limit >= face_mask(128) - 1e-3).all()  # never tighter than the oval mask
+    assert limit[8, 10] == 0.0 and limit[8, 117] == 0.0  # forehead corners (hair) removed
+    assert limit[120, 64] > 0.99  # chin is left to the outline
 
 
 def similarity(scale: float, tx: float, ty: float) -> np.ndarray:

@@ -82,9 +82,29 @@ def face_mask(size: int) -> FloatArray:
     return soft
 
 
-# outline: 106-landmark face contour (D26). The M3 square mask was removed: its soft edge always
-# runs across the ears (half-transparent ears), see DECISIONS D28.
-MASK_SHAPES = ("outline", "oval")
+@lru_cache(maxsize=8)
+def forehead_limit(size: int) -> FloatArray:
+    """Upper bound for the outline mask (DECISIONS D37): a large soft ellipse in crop space.
+
+    The outline's forehead (brows raised along chin → brows) is a wide flat polygon edge; it ran
+    into the hair and, with the head turned, past the far temple onto the background. The ellipse
+    has its top a bit above the oval mask's (y=18 vs 24 @128) and is wider than the jaw lower
+    down, so in practice it trims only the forehead corners; one smooth curve, no seams.
+    """
+    s = size / 128.0
+    limit = np.zeros((size, size), np.float32)
+    center = (round(64 * s), round(80 * s))
+    axes = (round(46 * s), round(62 * s))
+    cv2.ellipse(limit, center, axes, 0, 0, 360, 1.0, -1, lineType=cv2.LINE_AA)
+    soft = np.clip(np.asarray(cv2.GaussianBlur(limit, (0, 0), 3 * s), np.float32), 0.0, 1.0)
+    soft.setflags(write=False)
+    return soft
+
+
+# oval: face_mask (default, D34); outline: 106-landmark face contour (D26) capped by
+# forehead_limit (D37). The M3 square mask was removed: its soft edge always runs across the ears
+# (half-transparent ears), see DECISIONS D28.
+MASK_SHAPES = ("oval", "outline")
 
 
 def crop_roi(

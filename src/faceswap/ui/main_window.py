@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSlider,
+    QStyle,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -32,8 +33,10 @@ from faceswap.config import AppConfig
 from faceswap.core.cameras import CameraDevice, list_cameras
 from faceswap.core.capture import CaptureFormat
 from faceswap.core.detector import Detector
+from faceswap.core.enhancer import ENHANCERS, Enhancer, find_enhancer
 from faceswap.core.errors import CAMERA_PERMISSION_HINT, CameraError, FaceSwapError
 from faceswap.core.landmarks import Landmarker
+from faceswap.core.model_catalog import MANIFEST, human_size, missing_required
 from faceswap.core.model_hub import PERFORMANCE_MODES, ModelHub, find_mode
 from faceswap.core.models import LazyModel, resolve_models_dir
 from faceswap.core.permissions import (
@@ -47,6 +50,7 @@ from faceswap.core.source_faces import Embedder, SourceFace, load_source_face
 from faceswap.core.source_gallery import HOTKEY_SLOTS, SourceGallery
 from faceswap.core.swapper import Swapper
 from faceswap.ui.bridge import CoreBridge
+from faceswap.ui.download_dialog import confirm_download, download_models
 from faceswap.ui.overlay import format_overlay
 from faceswap.ui.source_gallery import SourceGalleryWidget
 from faceswap.ui.swap_switch import SwapSwitch
@@ -57,9 +61,20 @@ logger = logging.getLogger(__name__)
 
 MOUTH_SIZE_RANGE = (100, 250)  # % of the lip contour (core.mouth_mask.SIZE_RANGE)
 MOUTH_BLUR_RANGE = (0, 50)  # % of the mouth width (core.mouth_mask.FEATHER_RANGE)
+ENHANCE_STRENGTH_RANGE = (0, 100)  # % of the enhanced face blended in
+START_BUTTON_STYLE = """
+QPushButton#start { padding: 6px 22px; border-radius: 8px; border: none; font-weight: bold;
+                    font-size: 14px; color: white; background: #2e7d4f; }
+QPushButton#start:hover { background: #379660; }
+QPushButton#start:pressed { background: #25663f; }
+QPushButton#start[running="true"] { background: #b23b3b; }
+QPushButton#start[running="true"]:hover { background: #c74545; }
+QPushButton#start[running="true"]:pressed { background: #8f2f2f; }
+QPushButton#start:disabled { background: #3a3a3a; color: #777; }
+"""
 MASK_CHOICES = (
-    ("outline", "Face outline", "Follows your jaw line: ears, hair and neck stay yours (default)"),
-    ("oval", "Oval", "Fixed oval from brows to chin"),
+    ("oval", "Oval", "Soft oval from brows to chin (default)"),
+    ("outline", "Face outline", "Follows your jaw line: ears, hair and neck stay yours"),
 )
 
 
@@ -124,7 +139,8 @@ class MainWindow(QMainWindow):
             swapper=swapper,
             embedder=embedder,
         )
-        self.embedder = self.models.embedder
+        # Real models only (tests inject fakes): offer to download missing model files.
+        self._offer_downloads = detector is None and swapper is None and embedder is None
         self._watched: set[int] = set()  # LazyModels with a failure callback attached
         self.gallery = SourceGallery()
         self._load_request = 0
@@ -152,8 +168,12 @@ class MainWindow(QMainWindow):
         self.refresh_button.setToolTip("Search for cameras again")
         self.refresh_button.clicked.connect(self.refresh_cameras)
         self.start_button = QPushButton("Start")
+        self.start_button.setObjectName("start")
+        self.start_button.setStyleSheet(START_BUTTON_STYLE)
+        self.start_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.start_button.setEnabled(False)
         self.start_button.clicked.connect(self.toggle_session)
+        self._show_running(False)
         self.overlay_checkbox = QCheckBox("Overlay")
         self.overlay_checkbox.setChecked(config.show_overlay)
         self.overlay_checkbox.toggled.connect(self._on_overlay_toggled)
@@ -180,16 +200,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("0"), self, self._toggle_swap)
         self.model_combo = QComboBox()
         self.model_combo.setToolTip("Face swap model (only models found in the models folder)")
-        for info in self.models.available_models():
-            self.model_combo.addItem(info.label, info.id)
-            index = self.model_combo.count() - 1
-            self.model_combo.setItemData(
-                index, f"{info.description}\nLicense: {info.license}", Qt.ItemDataRole.ToolTipRole
-            )
-        if self.model_combo.count() == 0:
-            self.model_combo.addItem("No swap model found", "")
-            self.model_combo.setEnabled(False)
-        self.model_combo.setCurrentIndex(max(self.model_combo.findData(config.swap_model), 0))
+        self._fill_model_combo()
         self.model_combo.currentIndexChanged.connect(self._on_model_selected)
         self.mode_combo = QComboBox()
         for mode in PERFORMANCE_MODES:
@@ -224,6 +235,21 @@ class MainWindow(QMainWindow):
         )
         self.mouth_blur_slider.valueChanged.connect(self._on_mouth_blur_changed)
         self._update_mouth_controls()
+        self.enhance_combo = QComboBox()
+        self.enhance_combo.setToolTip(
+            "Face enhancer: re-renders the swapped face sharper (eyes, skin, teeth). "
+            "Costs FPS: see 'enhance' in the overlay."
+        )
+        self._fill_enhance_combo()
+        self.enhance_combo.currentIndexChanged.connect(self._on_enhancer_selected)
+        self.enhance_slider, self.enhance_value = self._make_slider(
+            ENHANCE_STRENGTH_RANGE,
+            config.enhance_strength,
+            "How much of the enhanced face is blended in (lower keeps more of the swap's "
+            "likeness to the source face)",
+        )
+        self.enhance_slider.valueChanged.connect(self._on_enhance_strength_changed)
+        self._update_enhance_controls()
 
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Camera:"))
@@ -253,6 +279,11 @@ class MainWindow(QMainWindow):
         source_row.addWidget(self.mask_combo)
 
         mouth_row = QHBoxLayout()
+        mouth_row.addWidget(QLabel("Enhance:"))
+        mouth_row.addWidget(self.enhance_combo)
+        mouth_row.addWidget(QLabel("Strength:"))
+        mouth_row.addWidget(self.enhance_slider)
+        mouth_row.addWidget(self.enhance_value)
         mouth_row.addStretch(1)
         mouth_row.addWidget(self.mouth_checkbox)
         mouth_row.addWidget(QLabel("Size:"))
@@ -274,22 +305,51 @@ class MainWindow(QMainWindow):
 
         # After the window is shown: a permission prompt may block the main thread.
         QTimer.singleShot(0, self.refresh_cameras)
-        self._preload_models()
         self._sources_changed(sync_config=False)
-        saved = [Path(p) for p in config.gallery_paths() if Path(p).is_file()]
+        if self._offer_downloads and missing_required(self.models.models_dir):
+            QTimer.singleShot(0, self._offer_required_download)  # once the window is up
+        else:
+            self._start_models_and_sources()
+
+    def _start_models_and_sources(self) -> None:
+        self._preload_models()
+        saved = [Path(p) for p in self.config.gallery_paths() if Path(p).is_file()]
         if saved:
             self.load_sources(saved, user=False)
+
+    def _offer_required_download(self) -> None:
+        """Required model files are missing: ask (file, source, size, license), download on
+        consent, then load. Declined or failed → start anyway; the usual errors explain."""
+        specs = missing_required(self.models.models_dir)
+        if (
+            specs
+            and confirm_download(
+                self, specs, "FaceSwap Live needs these models to find and swap faces:"
+            )
+            and download_models(self, specs, self.models.models_dir)
+        ):
+            self.models.reset()
+            self.model_combo.blockSignals(True)
+            self._fill_model_combo()
+            self.model_combo.blockSignals(False)
+        self._start_models_and_sources()
 
     # ------------------------------------------------------------------ models
 
     @property
+    def embedder(self) -> LazyModel[Embedder]:
+        return self.models.embedder
+
+    @property
     def detector(self) -> LazyModel[Detector]:
-        return self.models.detector(self.config.performance_mode)
+        return self.models.detector(self.config.performance_mode, self.config.enhancer)
 
     @property
     def swappers(self) -> list[LazyModel[Swapper]]:
-        """[primary, *extra workers] for the selected model and performance mode."""
-        return self.models.swappers(self.config.swap_model, self.config.performance_mode)
+        """[primary, *extra workers] for the selected model, performance mode and enhancer."""
+        return self.models.swappers(
+            self.config.swap_model, self.config.performance_mode, self.config.enhancer
+        )
 
     @property
     def swapper(self) -> LazyModel[Swapper]:
@@ -299,8 +359,10 @@ class MainWindow(QMainWindow):
         """Start loading the selected models in the background; report failures once."""
         bridge = self.bridge
         models: list[LazyModel[Any]] = [self.detector, *self.swappers, self.embedder]
-        if (landmarker := self.models.landmarker(self.config.performance_mode)) is not None:
+        if (landmarker := self._landmarker_model()) is not None:
             models.append(landmarker)
+        if (enhancer := self._enhancer_model()) is not None:
+            models.append(enhancer)
         for lazy in models:
             if id(lazy) not in self._watched:
                 self._watched.add(id(lazy))
@@ -309,6 +371,88 @@ class MainWindow(QMainWindow):
                 )
             if lazy is not self.embedder:
                 lazy.request()
+
+    def _fill_model_combo(self) -> None:
+        self.model_combo.clear()
+        self.model_combo.setEnabled(True)
+        for info in self.models.available_models():
+            self.model_combo.addItem(info.label, info.id)
+            index = self.model_combo.count() - 1
+            self.model_combo.setItemData(
+                index, f"{info.description}\nLicense: {info.license}", Qt.ItemDataRole.ToolTipRole
+            )
+        if self.model_combo.count() == 0:
+            self.model_combo.addItem("No swap model found", "")
+            self.model_combo.setEnabled(False)
+        self.model_combo.setCurrentIndex(max(self.model_combo.findData(self.config.swap_model), 0))
+
+    # ------------------------------------------------------------------ enhancer
+
+    def _landmarker_model(self) -> LazyModel[Landmarker] | None:
+        return self.models.landmarker(self.config.performance_mode, self.config.enhancer)
+
+    def _enhancer_model(self) -> LazyModel[Enhancer] | None:
+        if self.config.enhancer == "off":
+            return None
+        return self.models.enhancer(self.config.enhancer, self.config.performance_mode)
+
+    def _fill_enhance_combo(self) -> None:
+        """Off + every known enhancer; not downloaded ones say so (selecting asks first)."""
+        self.enhance_combo.clear()
+        self.enhance_combo.addItem("Off", "off")
+        for info in ENHANCERS:
+            label = info.label
+            if not info.is_available(self.models.models_dir):
+                label += f"  (download {human_size(MANIFEST[info.id].size)})"
+            self.enhance_combo.addItem(label, info.id)
+            self.enhance_combo.setItemData(
+                self.enhance_combo.count() - 1,
+                f"{info.description}\nLicense: {info.license}",
+                Qt.ItemDataRole.ToolTipRole,
+            )
+        current = self.config.enhancer if self._enhancer_model() is not None else "off"
+        self.enhance_combo.setCurrentIndex(max(self.enhance_combo.findData(current), 0))
+
+    def _on_enhancer_selected(self, combo_index: int) -> None:
+        enhancer_id = self.enhance_combo.itemData(combo_index)
+        if not isinstance(enhancer_id, str):
+            return
+        info = find_enhancer(enhancer_id)
+        if info is not None and not info.is_available(self.models.models_dir):
+            spec = MANIFEST[info.id]
+            ok = confirm_download(
+                self, [spec], f"{info.label} is not downloaded yet:"
+            ) and download_models(self, [spec], self.models.models_dir)
+            self.enhance_combo.blockSignals(True)
+            if not ok:  # back to the previous choice
+                self.enhance_combo.setCurrentIndex(
+                    max(self.enhance_combo.findData(self.config.enhancer), 0)
+                )
+                self.enhance_combo.blockSignals(False)
+                return
+            self.config.enhancer = enhancer_id
+            self._fill_enhance_combo()
+            self.enhance_combo.blockSignals(False)
+        placement_before = (self.detector, self.swappers)
+        self.config.enhancer = enhancer_id
+        self._update_enhance_controls()
+        if (self.detector, self.swappers) != placement_before:
+            # GPEN took the Neural Engine: detector → GPU, no ANE swap worker (D35)
+            self._on_models_changed()  # restarts a running session with the new models
+            return
+        self._preload_models()  # starts loading the enhancer now, not on the first frame
+        if self._session is not None:
+            self._session.update_settings(self._pipeline_settings())
+
+    def _on_enhance_strength_changed(self, value: int) -> None:
+        self.config.enhance_strength = value
+        self._update_enhance_controls()
+        if self._session is not None:
+            self._session.update_settings(self._pipeline_settings())
+
+    def _update_enhance_controls(self) -> None:
+        self.enhance_slider.setEnabled(self.config.enhancer != "off")
+        self.enhance_value.setText(f"{self.enhance_slider.value()}%")
 
     def _on_model_selected(self, combo_index: int) -> None:
         data = self.model_combo.itemData(combo_index)
@@ -462,25 +606,36 @@ class MainWindow(QMainWindow):
                 sid, f"{fmt.width}x{fmt.height} @ {fmt.fps:.0f} fps"
             ),
             detector=self.detector,
-            landmarker=self.models.landmarker(self.config.performance_mode),
+            landmarker=self._landmarker_model(),
             swapper=self.swapper,
             extra_swappers=self.swappers[1:],
             settings=self._pipeline_settings(),
         )
         self._display_fps.reset()
         self._session.start()
-        self.start_button.setText("Stop")
+        self._show_running(True)
         self.camera_combo.setEnabled(False)
         self.refresh_button.setEnabled(False)
         self.video.clear("Opening camera…")
         self.statusBar().showMessage(f"Opening camera {self.config.camera_index}…")
+
+    def _show_running(self, running: bool) -> None:
+        """Green "Start" ↔ red "Stop" (style picks the colour from the `running` property)."""
+        button = self.start_button
+        icon = QStyle.StandardPixmap.SP_MediaStop if running else QStyle.StandardPixmap.SP_MediaPlay
+        button.setText("Stop" if running else "Start")
+        button.setIcon(self.style().standardIcon(icon))
+        button.setToolTip("Stop the camera" if running else "Open the camera and start swapping")
+        button.setProperty("running", running)
+        button.style().unpolish(button)
+        button.style().polish(button)
 
     def stop_session(self) -> None:
         if self._session is None:
             return
         session, self._session = self._session, None
         session.stop()
-        self.start_button.setText("Start")
+        self._show_running(False)
         self._set_controls_enabled(True)
         self.video.clear()
         self.statusBar().showMessage("Stopped", 3000)
@@ -561,6 +716,11 @@ class MainWindow(QMainWindow):
             self._source,
             detector_available=self.detector.state != "failed",
             swapper_available=self.swapper.state != "failed",
+            enhancer=self._enhancer_model(),
+            enhance_parallel=self.models.enhancer_units(
+                self.config.enhancer, self.config.performance_mode
+            )
+            == "CPUAndNeuralEngine",
         )
 
     def _on_swap_toggled(self, checked: bool) -> None:

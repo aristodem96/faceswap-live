@@ -7,6 +7,8 @@ comparable between commits. `--camera N` uses a real camera instead.
 
 Usage:
     uv run python scripts/benchmark.py [--seconds 20] [--camera N] [--source PHOTO]
+        [--ane-worker] [--detector ane|gpu|cpu]
+        [--enhancer gpen_bfr_256|gfpgan_1.4 [--enhancer-on gpu|ane]]
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import cv2
 import numpy as np
 
 from faceswap.core.detector import lazy_face_detector
+from faceswap.core.enhancer import ENHANCERS, lazy_face_enhancer
 from faceswap.core.landmarks import lazy_face_landmarker
 from faceswap.core.models import default_models_dir
 from faceswap.core.pipeline import PipelineSettings, ProcessedFrame
@@ -114,6 +117,9 @@ def main() -> int:
     parser.add_argument("--no-swap", action="store_true", help="detection only")
     parser.add_argument("--ane-worker", action="store_true", help="2nd swap worker on the ANE")
     parser.add_argument("--detector", choices=["ane", "gpu", "cpu"], default="ane")
+    parser.add_argument("--enhancer", choices=[e.id for e in ENHANCERS], default=None)
+    parser.add_argument("--enhancer-on", choices=["gpu", "ane"], default="gpu")
+    parser.add_argument("--strength", type=float, default=0.7, help="enhancer blend 0..1")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
@@ -125,7 +131,14 @@ def main() -> int:
         [lazy_face_swapper(models, compute_units="CPUAndNeuralEngine")] if args.ane_worker else []
     )
     embedder = lazy_face_embedder(models)
+    units = "CPUAndNeuralEngine" if args.enhancer_on == "ane" else "CPUAndGPU"
+    enhancer = (
+        lazy_face_enhancer(models, args.enhancer, compute_units=units) if args.enhancer else None
+    )
     print("Loading models…", flush=True)
+    if enhancer is not None and enhancer.wait() is None:
+        print(f"{enhancer.name}: {enhancer.error}", file=sys.stderr)
+        return 1
     det, emb = detector.wait(), embedder.wait()
     landmarker.wait()
     sw = None if args.no_swap else swapper.wait()
@@ -170,7 +183,14 @@ def main() -> int:
         landmarker=landmarker,
         swapper=swapper,
         extra_swappers=extra,
-        settings=PipelineSettings(detect_faces=True, swap=not args.no_swap, source=source),
+        settings=PipelineSettings(
+            detect_faces=True,
+            swap=not args.no_swap,
+            source=source,
+            enhancer=enhancer,
+            enhance_parallel=args.enhancer_on == "ane",
+            enhance_strength=args.strength,
+        ),
     )
     session.start()
     try:
@@ -202,7 +222,8 @@ def main() -> int:
     with_face = sum(1 for r in done if r.faces)
 
     workers = "GPU+ANE" if extra else "GPU"
-    print(f"\n{label}, {elapsed:.1f}s, swap workers {workers}, detector {args.detector}")
+    enh = f", enhancer {args.enhancer} on {args.enhancer_on}" if args.enhancer else ""
+    print(f"\n{label}, {elapsed:.1f}s, swap workers {workers}, detector {args.detector}{enh}")
     print(f"  output fps      {len(done) / elapsed:6.1f}   (dropped {dropped} input frames)")
     print(f"  frames w/ face  {with_face / len(done):6.0%}")
     print(f"  not swapped     {dropped_jobs:6d}   detected frames (workers busy), stale {stale}")

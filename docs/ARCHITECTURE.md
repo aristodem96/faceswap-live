@@ -107,9 +107,14 @@ Inside processing (M4, D23–D25):
 - `core/model_hub.py` — `PERFORMANCE_MODES`, `ModelHub` (creates + caches LazyModels per choice).
 - `core/mouth_mask.py` — mouth mask geometry from the 106 landmarks (`OUTER_LIPS`), `cut_out`
   (pure numpy/OpenCV, unit-tested).
-- `core/enhancer.py` — optional GFPGAN/CodeFormer ONNX.
+- `core/enhancer.py` — `Enhancer` adapter, `OnnxFaceEnhancer` (GPEN-BFR-256, GFPGAN 1.4; FFHQ
+  alignment), `enhance_face()` (blends only inside the swap mask) (D31).
+- `core/model_catalog.py` — download manifest, SHA256-verified `install()`, `missing_required()`,
+  local inswapper FP16 build; used by the app's download dialog and `scripts/download_models.py`
+  (D32).
 - `core/pipeline.py` — `Pipeline` (processing thread, SwapJob, publish in order), `Presenter`.
 - `output/virtual_cam.py`, `output/recorder.py` — sinks implementing a small `FrameSink` protocol.
+- `ui/download_dialog.py` (confirm + progress), `ui/swap_switch.py` (Original | Swapped),
 - `ui/main_window.py`, `ui/source_gallery.py` (thumbnail strip), `ui/video_widget.py`,
   `ui/overlay.py`, `ui/bridge.py` — Qt only, no processing logic.
 - `utils/fps.py`, `utils/timing.py`, `utils/image.py`.

@@ -1,9 +1,13 @@
 """Processing: newest captured frame → find faces → swap → publish (DECISIONS D24).
 
-Two stages run in parallel (one-frame pipelining):
+Stages run in parallel (one frame each, newest only):
 
-    pipeline thread:  detect + track + align frame N+1  ──▶ SwapJob (newest only)
-    swap worker(s):   generate + paste frame N          ──▶ publish
+    pipeline thread:  detect + track + align frame N+2  ──▶ SwapJob
+    swap worker(s):   generate + paste frame N+1        ──▶ EnhanceJob (if an enhancer is on)
+    enhance worker:   enhance frame N                   ──▶ publish
+
+The enhancer runs on another compute unit than the swap (GPEN on the Neural Engine while inswapper
+uses the GPU), so the extra stage costs latency, not frame rate (DECISIONS D31).
 
 Every published frame is swapped from ITSELF (never re-uses a crop generated from an older frame:
 that looked like a sliding sticker and lagged expressions, D22 → D24). Results are published in
@@ -13,7 +17,6 @@ capture order; a result older than one already published is dropped. Without run
 With several workers of different speed (GPU ~56 ms, Neural Engine ~120 ms per face) results
 finish out of order, so a `Presenter` publishes each frame at capture time + D, where D adapts to
 the observed processing latency (p90). Output is then in order and evenly paced (D25).
-Mouth mask / enhancement plug in here later.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from numpy.typing import NDArray
 from faceswap.config import AppConfig
 from faceswap.core.capture import CapturedFrame
 from faceswap.core.detector import Detector
+from faceswap.core.enhancer import Enhancer, enhance_face
 from faceswap.core.errors import FaceSwapError
 from faceswap.core.face_finder import FaceFinder
 from faceswap.core.frame_slot import LatestSlot, SlotClosedError
@@ -54,6 +58,7 @@ from faceswap.core.swapper import (
     Matrix,
     Swapper,
     face_mask,
+    forehead_limit,
     paste_back,
 )
 from faceswap.core.tracker import OneEuroFilter, TrackedFace
@@ -85,6 +90,17 @@ class PipelineSettings:
     mouth_mask: bool = False
     mouth_size: float = DEFAULT_SIZE
     mouth_feather: float = DEFAULT_FEATHER
+    # Face enhancer (M7): None = off; strength = blend of the enhanced face, 0..1.
+    enhancer: LazyModel[Enhancer] | None = None
+    enhance_strength: float = 0.7
+    # True when the enhancer runs on another compute unit than the swap (GPEN on the Neural
+    # Engine): then it is a separate pipeline stage. On the same GPU a separate stage only adds
+    # contention and latency (measured: GFPGAN 4.7 → 3.4 fps), so it runs right after the swap.
+    enhance_parallel: bool = False
+
+
+def enhance_strength_from_percent(percent: int) -> float:
+    return float(np.clip(percent / 100.0, 0.0, 1.0))
 
 
 def pipeline_settings(
@@ -93,6 +109,8 @@ def pipeline_settings(
     *,
     detector_available: bool = True,
     swapper_available: bool = True,
+    enhancer: LazyModel[Enhancer] | None = None,
+    enhance_parallel: bool = False,
 ) -> PipelineSettings:
     """Derive which stages run from user-facing settings.
 
@@ -106,11 +124,14 @@ def pipeline_settings(
         swap=swap,
         source=source,
         smooth_landmarks=config.smooth_landmarks,
-        # Unknown/removed shapes in an old config (e.g. "square") → default outline.
+        # Unknown/removed shapes in an old config (e.g. "square") → default oval.
         mask_shape=config.mask_shape if config.mask_shape in MASK_SHAPES else MASK_SHAPES[0],
         mouth_mask=config.mouth_mask,
         mouth_size=mouth_size_from_percent(config.mouth_mask_size),
         mouth_feather=mouth_feather_from_percent(config.mouth_mask_blur),
+        enhancer=enhancer,
+        enhance_strength=enhance_strength_from_percent(config.enhance_strength),
+        enhance_parallel=enhance_parallel,
     )
 
 
@@ -135,6 +156,17 @@ class SwapJob:
     timings_ms: dict[str, float]
     status: str
     t_submit_ns: int
+    enhancer: Enhancer | None = None
+    enhance_strength: float = 1.0
+    enhance_parallel: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class EnhanceJob:
+    swapped: ProcessedFrame
+    job: SwapJob
+    crop_size: int  # swap crop size (for the default oval mask)
+    t_submit_ns: int  # 0 = inline (no queue)
 
 
 class Presenter:
@@ -223,6 +255,7 @@ class Pipeline:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._pool: LatestJobPool[SwapJob] | None = None
+        self._enhance_pool: LatestJobPool[EnhanceJob] | None = None
         self._presenter: Presenter | None = None
         self._publish_lock = threading.Lock()
         self._last_published = 0
@@ -236,8 +269,9 @@ class Pipeline:
 
     @property
     def dropped_jobs(self) -> int:
-        """Detected frames that no worker was free to swap (replaced by a newer frame)."""
-        return self._pool.dropped_jobs if self._pool is not None else 0
+        """Frames no worker was free to swap or enhance (replaced by a newer frame)."""
+        pools = (self._pool, self._enhance_pool)
+        return sum(pool.dropped_jobs for pool in pools if pool is not None)
 
     def start(self) -> None:
         if self._thread is not None:
@@ -250,6 +284,8 @@ class Pipeline:
                 [self._make_handler(lazy) for lazy in self._swappers], name="swap"
             )
             self._pool.start()
+            self._enhance_pool = LatestJobPool([self._handle_enhance], name="enhance")
+            self._enhance_pool.start()
         self._thread = threading.Thread(target=self._run, name="pipeline", daemon=True)
         self._thread.start()
 
@@ -261,6 +297,8 @@ class Pipeline:
                 logger.warning("Pipeline thread did not stop within %.1fs", timeout_s)
         if self._pool is not None:
             self._pool.stop(timeout_s)
+        if self._enhance_pool is not None:
+            self._enhance_pool.stop(timeout_s)
         if self._presenter is not None:
             self._presenter.stop(timeout_s)
 
@@ -295,11 +333,26 @@ class Pipeline:
             if swapper is not None:
                 latent = self._latent_for(settings.source, swapper)
                 crops = self._align(frame, faces, swapper, settings, timings)
-                job = SwapJob(frame, faces, crops, latent, timings, status, time.perf_counter_ns())
+                enhancer, status = self._enhancer_for(settings, status)
+                job = SwapJob(
+                    frame,
+                    faces,
+                    crops,
+                    latent,
+                    timings,
+                    status,
+                    time.perf_counter_ns(),
+                    enhancer,
+                    settings.enhance_strength,
+                    settings.enhance_parallel,
+                )
                 if self._pool is not None and self._pool.is_running:
                     self._pool.submit(job)
                     return None
-                return self._run_job(swapper, job)
+                swapped = self._run_job(swapper, job)  # inline (tests, scripts)
+                if job.enhancer is None or job.enhance_strength <= 0:
+                    return swapped
+                return self._run_enhance(EnhanceJob(swapped, job, swapper.crop_size, 0))
             if (error := self._swapper.error) is not None:
                 self._report(error)
                 status = "Face swapper unavailable"
@@ -358,7 +411,8 @@ class Pipeline:
                 crop, matrix = swapper.align(frame.image, face.kps)
                 mask: FloatArray | None = None
                 if pts is not None and settings.mask_shape == "outline":
-                    mask = region_mask(face_outline(pts), matrix, size)
+                    outline = region_mask(face_outline(pts), matrix, size)
+                    mask = np.minimum(outline, forehead_limit(size))  # D37
                 if pts is not None and settings.mouth_mask:
                     mouth = mouth_mask(
                         pts,
@@ -397,16 +451,56 @@ class Pipeline:
                 result.append(points)
         return result
 
+    @staticmethod
+    def _run_enhance(task: EnhanceJob) -> ProcessedFrame:
+        """Enhance every swapped face in place (the swapped image is private to this job)."""
+        swapped, job = task.swapped, task.job
+        assert job.enhancer is not None
+        timings = dict(swapped.timings_ms)
+        if task.t_submit_ns:
+            timings["enh wait"] = (time.perf_counter_ns() - task.t_submit_ns) / 1e6
+        with timed(timings, "enhance"):
+            for face, (_crop, matrix, mask) in zip(job.faces, job.crops, strict=True):
+                blend = face_mask(task.crop_size) if mask is None else mask
+                enhance_face(
+                    job.enhancer,
+                    swapped.image,
+                    face.kps,
+                    blend,
+                    matrix,
+                    job.enhance_strength,
+                )
+        return ProcessedFrame(
+            seq=swapped.seq,
+            t_capture_ns=swapped.t_capture_ns,
+            t_done_ns=time.perf_counter_ns(),
+            image=swapped.image,
+            timings_ms=timings,
+            faces=swapped.faces,
+            status=swapped.status,
+        )
+
     def _make_handler(self, lazy: LazyModel[Swapper]) -> Callable[[SwapJob], None]:
         primary = self._swapper
 
         def handle(job: SwapJob) -> None:
             # An extra model that is still loading (or failed) → use the primary one.
             swapper = lazy.get() or (primary.get() if primary is not None else None)
-            if swapper is not None:
-                self._deliver(self._run_job(swapper, job))
+            if swapper is None:
+                return
+            swapped = self._run_job(swapper, job)
+            pool = self._enhance_pool
+            if job.enhancer is None or job.enhance_strength <= 0:
+                self._deliver(swapped)
+            elif job.enhance_parallel and pool is not None:
+                pool.submit(EnhanceJob(swapped, job, swapper.crop_size, time.perf_counter_ns()))
+            else:  # same compute unit: right after the swap, in this worker
+                self._deliver(self._run_enhance(EnhanceJob(swapped, job, swapper.crop_size, 0)))
 
         return handle
+
+    def _handle_enhance(self, task: EnhanceJob) -> None:
+        self._deliver(self._run_enhance(task))
 
     def _deliver(self, result: ProcessedFrame) -> None:
         if self._presenter is not None:
@@ -428,6 +522,19 @@ class Pipeline:
             self.fps_meter.tick()
         if self._on_result is not None:
             self._on_result(result)
+
+    def _enhancer_for(self, settings: PipelineSettings, status: str) -> tuple[Enhancer | None, str]:
+        """The ready enhancer (or None) and the overlay status while it loads / after a failure:
+        swapping goes on without enhancement meanwhile."""
+        if settings.enhancer is None:
+            return None, status
+        enhancer = settings.enhancer.get()
+        if enhancer is not None:
+            return enhancer, status
+        if (error := settings.enhancer.error) is not None:
+            self._report(error)
+            return None, status or "Face enhancer unavailable"
+        return None, status or "Loading face enhancer…"
 
     def _latent_for(self, source: SourceFace, swapper: Swapper) -> FloatArray:
         if self._latent is None or self._latent[0] is not source:
