@@ -277,3 +277,26 @@ def test_missing_swapper_disables_swap_only(
     assert window.config.swap_enabled
     window.stop_session()
     window.close()
+
+
+def test_mode_change_while_running_restarts_session(qapp: QApplication) -> None:
+    cam = FakeCamera(fps=100)
+    window = make_window(cam)
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.start_session()
+    first_session = window._session
+    smooth = window.mode_combo.findData("smooth")
+    window.mode_combo.setCurrentIndex(smooth)
+    assert window.config.performance_mode == "smooth"
+    assert window.is_running and window._session is not first_session
+    assert process_until(qapp, lambda: window.video._image is not None)
+    window.stop_session()
+    window.close()
+
+
+def test_mask_choice_is_saved_in_config(qapp: QApplication) -> None:
+    window = make_window(FakeCamera())
+    window.mask_combo.setCurrentIndex(window.mask_combo.findData("oval"))
+    assert window.config.mask_shape == "oval"
+    assert window._pipeline_settings().mask_shape == "oval"
+    window.close()

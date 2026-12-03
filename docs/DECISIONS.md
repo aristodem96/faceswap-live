@@ -122,3 +122,118 @@ Found by a UI test: when a model failed before Start, the pipeline never touched
 disabled), so the user saw no message. `LazyModel.add_done_callback` → `model_failed` signal →
 one message per model + affected controls disabled for this run (config untouched).
 ArcFace for source photos runs on CPU (once per photo; avoids another CoreML compile).
+
+### D20. inswapper FP16, converted locally (2026-12-03)
+`scripts/convert_fp16.py` builds `models/inswapper_128_fp16.onnx` (278 MB) from the downloaded FP32
+model with `onnxruntime.transformers.float16.convert_float_to_float16(keep_io_types=True)` — no
+download, I/O stays float32. CoreML MLProgram/GPU: 56 ms vs 66 ms (FP32). Quality: ArcFace identity
+to the source 0.852 (FP16) vs 0.851 (FP32), max pixel diff 1/255. On the Neural Engine all ops are
+placed on the ANE but it takes 120 ms → GPU. The emap (`buff2fs`) is read by name, not position.
+FP32 stays the fallback (warning in the log).
+
+### D21. Own face alignment (Umeyama) instead of insightface/scikit-image (2026-12-03)
+`core/align.py` reimplements `face_align.estimate_norm` (same ArcFace template, Umeyama least
+squares) in numpy: matches insightface within 1e-4 px (test), removes the scikit-image
+`SimilarityTransform.estimate` FutureWarning (removed in skimage 2.2) and per-frame object overhead.
+
+### D22. Asynchronous swap: generate off the frame path, re-paste with the current geometry (2026-12-03) — REJECTED, see D24
+Even FP16 inswapper (56 ms) caps an inline pipeline at ~14 fps. Option A (chosen by the user): a swap
+worker thread generates swapped 128×128 crops from the newest aligned crops; every frame pastes the
+latest crop of each track using that frame's alignment matrix. Head motion is followed at camera
+fps; only expression lags (~100 ms p50). New tracks / new source are generated inline once so the
+real face never shows. Results are keyed by track id and source identity. `swap_mode: "sync"` in the
+config keeps the old behaviour for comparison. Synthetic benchmark: 14 → 30 fps, latency 90 → 15 ms.
+A second worker on the ANE (planned option) is not used: the ANE now runs the detector (D23), and
+sharing it would bring back the queueing problem.
+**Rejected after the user's visual test:** with motion the face visibly slid, expressions lagged
+and square edges showed. The re-paste only updates position/scale/roll; yaw, perspective,
+expression and the background inside the crop stay ~100 ms old. Deep-Live-Cam ships the same
+idea as an optional single-face mode with the same caveat; its default is per-frame sync.
+
+### D23. Detector on the Neural Engine at 320, ROI detection around tracked faces (2026-12-03)
+With the swap worker on the GPU, GPU detection (10 ms alone) waited behind 56 ms generations:
+45 ms p50 / 64 ms p95 → 20 fps. Measured under swap load (det_10g):
+| Variant | p50 | landmark diff vs GPU 640 full frame |
+|---|---|---|
+| GPU 640 full frame | 45 ms | — |
+| ANE 640 full frame | 38 ms | — |
+| CPU 320 / 256 full frame | 19 / 12 ms | 3.9 / 4.4 px |
+| ANE 320 full frame | 11.5 ms | 3.9 px |
+| ANE 320, ROI 1.6–2.0× face box | 10.7 ms | 1.8–1.9 px |
+→ ANE (MLProgram, CPUAndNeuralEngine), det_size 320, detect in a 1.8× ROI around each tracked face,
+full-frame scan when nothing is tracked and every 10 frames (new faces appear within ~0.3 s).
+Config field renamed `det_size` → `detector_input_size` so old saved 640 values are ignored.
+insightface 2.1 already builds a static-shape SCRFD session for CoreML (1 partition; the raw
+dynamic model has 4 partitions / 11 CPU nodes) — the Deep-Live-Cam "Shape/Gather fold" trick is
+not needed here. Raw inference @320: GPU 3.2 ms, ANE 10 ms; the rest is Python pre/post.
+"Detect every N frames" was not needed: ROI detection every frame fits the budget and gives
+fresh landmarks for every pasted frame.
+
+### D24. Frame-exact pipelined swap, elliptical mask, swap-model adapters (2026-12-03)
+Every output frame is swapped from itself. Parallelism comes from pipelining instead: the pipeline
+thread detects/tracks/aligns frame N+1 while a swap worker generates + pastes frame N
+(`core/job_pool.LatestJobPool`: one pending job, newest wins, nothing queues). Results publish in
+capture order. Synthetic benchmark: 17 fps, ~88 ms latency (sync M3 path: 14 fps).
+Mask: soft ellipse in aligned-crop space (brows→chin, cheek→cheek, σ=6 px @128) instead of the
+eroded square — keeps the target's own hairline, ears and background; idea from Deep-Live-Cam
+(`_fast_paste_back`). Models: `Swapper` is an adapter (crop_size, align, source_latent, generate);
+`core/swap_models.SWAP_MODELS` lists selectable models, offered only if their files exist.
+Research (2026-12): Deep-Live-Cam reports >20 fps on M3 Max with inswapper (27 ms; 40-core GPU vs
+our 18-core → our 56 ms is in line); their CoreML Pad fix is already in ORT 1.32 (1 partition).
+
+### D25. Performance modes: low latency (GPU) vs smooth (GPU + Neural Engine) (2026-12-03)
+Throughput of inswapper FP16 (swaps/s): 1 GPU 18.3; 2 GPU sessions/threads 18.5–18.8 (GPU
+saturated); GPU + ANE 26.3; 2 GPU + ANE 27.5. With two workers of different speed (56 vs 120 ms)
+frames finish out of order, so a `Presenter` publishes each at capture + D (D = p90 latency +
+3 ms, adaptive) — in order and evenly paced. Benchmark (synthetic, 1 face):
+| Mode | Detector | Output | Picture delay |
+|---|---|---|---|
+| low_latency: GPU worker | ANE | 17.0 fps | ~90 ms |
+| smooth: GPU + ANE workers | GPU | 23.5 fps | ~180 ms |
+| smooth with CPU detector | CPU | 23.2 fps | ~170 ms |
+The app does not delay audio: ~175 ms video delay is a visible lip-sync offset in calls, ~90 ms is
+within the usual tolerance. → user choice in the UI ("Mode"), default low_latency.
+
+### D26. Blend mask from the 106-point face outline; selectable mask shape (2026-12-03)
+User report: with the oval mask the ears "floated" — its feathered edge crossed the ears, mixing
+the real ear with generated skin. The oval lives in aligned space and cannot know where a given
+person's ears are (worse with yaw). Now the mask is the convex hull of the `2d106det` jaw contour
+(points 0-32; index order: see D27) + eyebrows raised by 0.5 × brow→chin distance, feathered
+INSIDE only (erode, blur σ = k/6), so it is 0 on the outline. Landmarks: 1.6 ms GPU / 2.4 ms ANE,
+smoothed per track with One Euro; the mask is built in crop space (128×128) per face.
+Identity transfer (ArcFace similarity to source, 5 sample faces) vs mask:
+| Mask | mean | note |
+|---|---|---|
+| square (M3) | 0.90 | covers ears/hair/background corners |
+| oval 48×58 | 0.82 | edge crosses ears |
+| outline, forehead +0.25, feather 0.10 | 0.69 | |
+| outline, forehead +0.5, feather 0.05 | ~0.75 | chosen |
+| outline, forehead +0.65, feather 0.04 | 0.78 | reaches into hair on people with hairstyles |
+A tighter mask keeps more of the target's own face shape (jaw, cheeks) → lower ArcFace score; the
+visual result looks natural. User choice in the UI: Face outline (default) / Oval / Square.
+inswapper does not transfer hair; "Square" only widens the area (forehead, hairline).
+
+### D27. Outline mask fix: 2d106det chin is point 0, not 16 (2026-12-03)
+User report: with the outline mask the sides of the face "shimmer" when turning the head. Analysis
+of a recorded clip (`scripts/record_clip.py` → offline replay of cached pipeline intermediates):
+- landmark jitter is small (contour ~1 px @128 crop, smoothing changes it little), generated-face
+  temporal change is not above the real face's, and the colour step at the seam is ~2/255. Colour
+  transfer (LAB mean/std or mean shift), crop-space landmark smoothing and wider feather did not
+  improve it measurably (wider feather lowers identity).
+- The real cause: `CHIN = 16` assumed a temple → chin → temple contour order. In `2d106det` the
+  contour is ordered 0 = chin, 1/17 = temples, 9-16 and 2-8 down the left side, 25-32 and 18-24
+  down the right side (`JAW_PATH`). Point 16 is on the jaw side, so "up" (chin → brows) was tilted
+  ~35° and the raised forehead was pushed sideways: the mask covered background next to the head
+  (garland lights), which inswapper re-renders blurred and differently each frame → shimmer, worst
+  on the far side when the head is turned.
+Fix: `CHIN = 0`, forehead raise stays 0.5 × brow→chin (≈ hairline). On the clip (100 frames),
+ArcFace similarity to source: 0.761 → 0.801 (frontal 0.80 → 0.83, yaw 0.73 → 0.77); the mask is
+now symmetric and stays on the head. Regression test with points in the real index order.
+
+### D28. Square mask removed (2026-12-03)
+User report: the "Square" mask (M3) makes the ears half-transparent. It covers almost the whole
+128×128 aligned crop, whose soft edge always runs across the ears, so that cannot be tuned away.
+Tried a "wide outline" instead (outline sides, forehead raised 0.8-1.0 × brow→chin): ArcFace
+0.817-0.824 vs 0.802 for the outline, but a visible seam across the scalp on head turns
+(generated vs real skin/stubble). Not worth an option. Square removed (user agreed); masks are
+Face outline (default) and Oval. A saved `"square"` in an old config falls back to outline.

@@ -1,15 +1,15 @@
-"""Main window: camera selection, Start/Stop, preview. Wiring only — no processing here."""
+"""Main window: camera, swap model + performance mode, Start/Stop, preview. Wiring only."""
 
 from __future__ import annotations
 
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -28,8 +28,10 @@ from PySide6.QtWidgets import (
 from faceswap.config import AppConfig
 from faceswap.core.cameras import CameraDevice, list_cameras
 from faceswap.core.capture import CaptureFormat
-from faceswap.core.detector import Detector, lazy_face_detector
+from faceswap.core.detector import Detector
 from faceswap.core.errors import CAMERA_PERMISSION_HINT, CameraError, FaceSwapError
+from faceswap.core.landmarks import Landmarker
+from faceswap.core.model_hub import PERFORMANCE_MODES, ModelHub, find_mode
 from faceswap.core.models import LazyModel, resolve_models_dir
 from faceswap.core.permissions import (
     CameraAccess,
@@ -38,19 +40,19 @@ from faceswap.core.permissions import (
 )
 from faceswap.core.pipeline import PipelineSettings, ProcessedFrame, pipeline_settings
 from faceswap.core.session import LiveSession, SessionStats
-from faceswap.core.source_faces import (
-    Embedder,
-    SourceFace,
-    lazy_face_embedder,
-    load_source_face,
-)
-from faceswap.core.swapper import Swapper, lazy_face_swapper
+from faceswap.core.source_faces import Embedder, SourceFace, load_source_face
+from faceswap.core.swapper import Swapper
 from faceswap.ui.bridge import CoreBridge
 from faceswap.ui.overlay import format_overlay
 from faceswap.ui.video_widget import VideoWidget
 from faceswap.utils.fps import FpsMeter
 
 logger = logging.getLogger(__name__)
+
+MASK_CHOICES = (
+    ("outline", "Face outline", "Follows your jaw line: ears, hair and neck stay yours (default)"),
+    ("oval", "Oval", "Fixed oval from brows to chin"),
+)
 
 
 class Session(Protocol):
@@ -74,7 +76,9 @@ class SessionFactory(Protocol):
         on_error: Callable[[FaceSwapError], None],
         on_started: Callable[[CaptureFormat], None],
         detector: LazyModel[Detector] | None,
+        landmarker: LazyModel[Landmarker] | None,
         swapper: LazyModel[Swapper] | None,
+        extra_swappers: Sequence[LazyModel[Swapper]],
         settings: PipelineSettings,
     ) -> Session: ...
 
@@ -104,12 +108,16 @@ class MainWindow(QMainWindow):
         self._display_fps = FpsMeter()
         # Models are shared across sessions and load in the background (CoreML init takes
         # seconds), so they are usually ready by the time the user presses Start.
-        models_dir = resolve_models_dir(config.models_dir)
-        self.detector = detector or lazy_face_detector(
-            models_dir, det_size=config.det_size, det_thresh=config.det_thresh
+        self.models = ModelHub(
+            resolve_models_dir(config.models_dir),
+            det_size=config.detector_input_size,
+            det_thresh=config.det_thresh,
+            detector=detector,
+            swapper=swapper,
+            embedder=embedder,
         )
-        self.swapper = swapper or lazy_face_swapper(models_dir)
-        self.embedder = embedder or lazy_face_embedder(models_dir)
+        self.embedder = self.models.embedder
+        self._watched: set[int] = set()  # LazyModels with a failure callback attached
         self._source: SourceFace | None = None
         self._source_request = 0  # ignore results of superseded loads
 
@@ -155,6 +163,36 @@ class MainWindow(QMainWindow):
         self.swap_checkbox.setToolTip("Replace faces in the video with the loaded face")
         self.swap_checkbox.setChecked(config.swap_enabled)
         self.swap_checkbox.toggled.connect(self._on_swap_toggled)
+        self.model_combo = QComboBox()
+        self.model_combo.setToolTip("Face swap model (only models found in the models folder)")
+        for info in self.models.available_models():
+            self.model_combo.addItem(info.label, info.id)
+            index = self.model_combo.count() - 1
+            self.model_combo.setItemData(
+                index, f"{info.description}\nLicense: {info.license}", Qt.ItemDataRole.ToolTipRole
+            )
+        if self.model_combo.count() == 0:
+            self.model_combo.addItem("No swap model found", "")
+            self.model_combo.setEnabled(False)
+        self.model_combo.setCurrentIndex(max(self.model_combo.findData(config.swap_model), 0))
+        self.model_combo.currentIndexChanged.connect(self._on_model_selected)
+        self.mode_combo = QComboBox()
+        for mode in PERFORMANCE_MODES:
+            self.mode_combo.addItem(mode.label, mode.id)
+            index = self.mode_combo.count() - 1
+            self.mode_combo.setItemData(index, mode.description, Qt.ItemDataRole.ToolTipRole)
+        self.mode_combo.setCurrentIndex(
+            max(self.mode_combo.findData(find_mode(config.performance_mode).id), 0)
+        )
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_selected)
+        self.mask_combo = QComboBox()
+        for shape, label, tip in MASK_CHOICES:
+            self.mask_combo.addItem(label, shape)
+            index = self.mask_combo.count() - 1
+            self.mask_combo.setItemData(index, tip, Qt.ItemDataRole.ToolTipRole)
+        self.mask_combo.setCurrentIndex(max(self.mask_combo.findData(config.mask_shape), 0))
+        config.mask_shape = self.mask_combo.currentData()  # a removed shape → the shown default
+        self.mask_combo.currentIndexChanged.connect(self._on_mask_selected)
 
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Camera:"))
@@ -170,6 +208,12 @@ class MainWindow(QMainWindow):
         source_row.addWidget(self.source_thumb)
         source_row.addWidget(self.source_label)
         source_row.addStretch(1)
+        source_row.addWidget(QLabel("Model:"))
+        source_row.addWidget(self.model_combo)
+        source_row.addWidget(QLabel("Mode:"))
+        source_row.addWidget(self.mode_combo)
+        source_row.addWidget(QLabel("Mask:"))
+        source_row.addWidget(self.mask_combo)
         source_row.addWidget(self.swap_checkbox)
 
         root = QVBoxLayout()
@@ -182,15 +226,71 @@ class MainWindow(QMainWindow):
 
         # After the window is shown: a permission prompt may block the main thread.
         QTimer.singleShot(0, self.refresh_cameras)
-        bridge = self.bridge
-        for lazy in (self.detector, self.swapper, self.embedder):
-            lazy.add_done_callback(
-                lambda m: bridge.model_failed.emit(m.name, str(m.error)) if m.error else None
-            )
-        self.detector.request()
-        self.swapper.request()
+        self._preload_models()
         if config.source_path and Path(config.source_path).is_file():
             self.load_source(Path(config.source_path))
+
+    # ------------------------------------------------------------------ models
+
+    @property
+    def detector(self) -> LazyModel[Detector]:
+        return self.models.detector(self.config.performance_mode)
+
+    @property
+    def swappers(self) -> list[LazyModel[Swapper]]:
+        """[primary, *extra workers] for the selected model and performance mode."""
+        return self.models.swappers(self.config.swap_model, self.config.performance_mode)
+
+    @property
+    def swapper(self) -> LazyModel[Swapper]:
+        return self.swappers[0]
+
+    def _preload_models(self) -> None:
+        """Start loading the selected models in the background; report failures once."""
+        bridge = self.bridge
+        models: list[LazyModel[Any]] = [self.detector, *self.swappers, self.embedder]
+        if (landmarker := self.models.landmarker(self.config.performance_mode)) is not None:
+            models.append(landmarker)
+        for lazy in models:
+            if id(lazy) not in self._watched:
+                self._watched.add(id(lazy))
+                lazy.add_done_callback(
+                    lambda m: bridge.model_failed.emit(m.name, str(m.error)) if m.error else None
+                )
+            if lazy is not self.embedder:
+                lazy.request()
+
+    def _on_model_selected(self, combo_index: int) -> None:
+        data = self.model_combo.itemData(combo_index)
+        if isinstance(data, str) and data:
+            self.config.swap_model = data
+            self._on_models_changed()
+
+    def _on_mode_selected(self, combo_index: int) -> None:
+        data = self.mode_combo.itemData(combo_index)
+        if isinstance(data, str):
+            self.config.performance_mode = data
+            self._on_models_changed()
+
+    def _on_mask_selected(self, combo_index: int) -> None:
+        data = self.mask_combo.itemData(combo_index)
+        if isinstance(data, str):
+            self.config.mask_shape = data
+            if self._session is not None:
+                self._session.update_settings(self._pipeline_settings())
+
+    def _on_models_changed(self) -> None:
+        self._preload_models()
+        # Controls disabled by a failure of the previous model may work again.
+        if self.detector.state != "failed" and self.swapper.state != "failed":
+            self.swap_checkbox.setEnabled(True)
+            self.swap_checkbox.setToolTip("Replace faces in the video with the loaded face")
+            self.swap_checkbox.blockSignals(True)
+            self.swap_checkbox.setChecked(self.config.swap_enabled)
+            self.swap_checkbox.blockSignals(False)
+        if self.is_running:  # the session's models are fixed: restart with the new ones
+            self.stop_session()
+            self.start_session()
 
     # ------------------------------------------------------------------ cameras
 
@@ -278,7 +378,9 @@ class MainWindow(QMainWindow):
                 sid, f"{fmt.width}x{fmt.height} @ {fmt.fps:.0f} fps"
             ),
             detector=self.detector,
+            landmarker=self.models.landmarker(self.config.performance_mode),
             swapper=self.swapper,
+            extra_swappers=self.swappers[1:],
             settings=self._pipeline_settings(),
         )
         self._display_fps.reset()

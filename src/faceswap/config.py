@@ -34,8 +34,14 @@ class AppConfig:
     # Face swap (M3)
     swap_enabled: bool = True
     source_path: str = ""  # last loaded source photo
-    det_size: int = 640  # square detector input; multiple of 32
+    # Square detector input, multiple of 32. Renamed from det_size (was 640) in M4: old saved
+    # values are ignored on purpose (D23).
+    detector_input_size: int = 320
     det_thresh: float = 0.5
+    smooth_landmarks: bool = True  # One Euro filter on landmarks (M4, core.tracker)
+    swap_model: str = "inswapper_128_fp16"  # core.swap_models.SWAP_MODELS id
+    performance_mode: str = "low_latency"  # core.model_hub.PERFORMANCE_MODES id
+    mask_shape: str = "outline"  # core.swapper.MASK_SHAPES: outline | oval
     models_dir: str = ""  # empty = <project>/models
 
     @classmethod

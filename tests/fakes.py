@@ -98,22 +98,61 @@ class FakeDetector:
 
 
 class FakeSwapper:
-    """Paints a white 9x9 square at the nose landmark; latent = embedding."""
+    """generate() returns an all-white crop (so the face area turns white); latent = embedding."""
+
+    name = "fake"
+    crop_size = 128
 
     def __init__(self) -> None:
         self.latents: list[Any] = []
+        self.generated = 0
+
+    def align(self, frame: Any, kps: Any) -> Any:
+        from faceswap.core.align import align_face
+
+        return align_face(frame, kps, self.crop_size)
 
     def source_latent(self, embedding: Any) -> Any:
         latent = np.asarray(embedding, np.float32).reshape(1, -1)
         self.latents.append(latent)
         return latent
 
-    def swap(self, frame: Any, kps: Any, latent: Any) -> None:
-        x, y = (int(v) for v in kps[2])
-        frame[max(y - 4, 0) : y + 5, max(x - 4, 0) : x + 5] = 255
+    def generate(self, aligned: Any, latent: Any) -> Any:
+        self.generated += 1
+        return np.full_like(aligned, 255)
 
 
 class FakeEmbedder:
     def embed(self, image: Any, kps: Any) -> Any:
         v = np.ones(512, np.float32)
         return v / np.linalg.norm(v)
+
+
+class BlobDetector:
+    """Detects white squares drawn by `draw_face` (in whatever image/ROI view it is given), so
+    ROI-based detection can be tested with real coordinates. Records input sizes."""
+
+    def __init__(self) -> None:
+        self.input_shapes: list[tuple[int, int]] = []
+
+    def detect(self, image: Any) -> list[Any]:
+        from faceswap.core.detector import DetectedFace
+
+        self.input_shapes.append(image.shape[:2])
+        mask = np.ascontiguousarray(image[..., 0] > 200, dtype=np.uint8)
+        n, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+        faces = []
+        for x0, y0, w, h, _area in stats[1:n]:
+            if w < 8 or h < 8:
+                continue  # barely visible at the ROI edge: ignore like a real detector
+            x1, y1 = x0 + w, y0 + h
+            kps = np.array(
+                [[0.3, 0.35], [0.7, 0.35], [0.5, 0.55], [0.35, 0.75], [0.65, 0.75]], np.float32
+            ) * [w, h] + [x0, y0]
+            bbox = np.array([x0, y0, x1, y1], np.float32)
+            faces.append(DetectedFace(bbox=bbox, kps=kps.astype(np.float32), score=0.9))
+        return faces
+
+
+def draw_face(image: Any, x: int, y: int, size: int = 60) -> None:
+    image[y : y + size, x : x + size] = 255

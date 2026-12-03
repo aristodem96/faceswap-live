@@ -1,24 +1,46 @@
-"""Processing thread: takes the newest captured frame, runs enabled stages, publishes the result.
+"""Processing: newest captured frame → find faces → swap → publish (DECISIONS D24).
 
-Stages: detect (M2) → swap (M3). Mouth mask / enhancement plug in here later.
+Two stages run in parallel (one-frame pipelining):
+
+    pipeline thread:  detect + track + align frame N+1  ──▶ SwapJob (newest only)
+    swap worker(s):   generate + paste frame N          ──▶ publish
+
+Every published frame is swapped from ITSELF (never re-uses a crop generated from an older frame:
+that looked like a sliding sticker and lagged expressions, D22 → D24). Results are published in
+capture order; a result older than one already published is dropped. Without running workers
+(direct `process()` calls in tests) the swap runs inline.
+
+With several workers of different speed (GPU ~56 ms, Neural Engine ~120 ms per face) results
+finish out of order, so a `Presenter` publishes each frame at capture time + D, where D adapts to
+the observed processing latency (p90). Output is then in order and evenly paced (D25).
+Mouth mask / enhancement plug in here later.
 """
 
 from __future__ import annotations
 
+import heapq
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
+import numpy as np
+from numpy.typing import NDArray
+
 from faceswap.config import AppConfig
-from faceswap.core.capture import CapturedFrame, Frame
-from faceswap.core.detector import DetectedFace, Detector
+from faceswap.core.capture import CapturedFrame
+from faceswap.core.detector import Detector
 from faceswap.core.errors import FaceSwapError
+from faceswap.core.face_finder import FaceFinder
 from faceswap.core.frame_slot import LatestSlot, SlotClosedError
+from faceswap.core.job_pool import LatestJobPool
+from faceswap.core.landmarks import Landmarker, face_outline, region_mask
 from faceswap.core.models import LazyModel
 from faceswap.core.source_faces import SourceFace
-from faceswap.core.swapper import FloatArray, Swapper
+from faceswap.core.swapper import MASK_SHAPES, FloatArray, Frame, Matrix, Swapper, paste_back
+from faceswap.core.tracker import OneEuroFilter, TrackedFace
 from faceswap.utils.fps import FpsMeter, timed
 
 logger = logging.getLogger(__name__)
@@ -31,6 +53,8 @@ class PipelineSettings:
     detect_faces: bool = True
     swap: bool = False
     source: SourceFace | None = None
+    smooth_landmarks: bool = True
+    mask_shape: str = "outline"  # core.swapper.MASK_SHAPES
 
 
 def pipeline_settings(
@@ -47,7 +71,14 @@ def pipeline_settings(
     """
     swap = config.swap_enabled and source is not None and swapper_available and detector_available
     detect = (config.show_face_boxes or swap) and detector_available
-    return PipelineSettings(detect_faces=detect, swap=swap, source=source)
+    return PipelineSettings(
+        detect_faces=detect,
+        swap=swap,
+        source=source,
+        smooth_landmarks=config.smooth_landmarks,
+        # Unknown/removed shapes in an old config (e.g. "square") → default outline.
+        mask_shape=config.mask_shape if config.mask_shape in MASK_SHAPES else MASK_SHAPES[0],
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,8 +88,73 @@ class ProcessedFrame:
     t_done_ns: int  # time.perf_counter_ns() when processing finished
     image: Frame  # BGR, same size as the captured frame
     timings_ms: dict[str, float] = field(default_factory=dict)
-    faces: tuple[DetectedFace, ...] = ()  # in `image` pixel coordinates
+    faces: tuple[TrackedFace, ...] = ()  # in `image` pixel coordinates, smoothed
     status: str = ""  # short human-readable note for the overlay ("Loading face detector…")
+
+
+@dataclass(frozen=True, slots=True)
+class SwapJob:
+    frame: CapturedFrame
+    faces: tuple[TrackedFace, ...]
+    # Per face: aligned crop, frame→crop matrix, blend mask in crop space (None → default ellipse).
+    crops: tuple[tuple[Frame, Matrix, FloatArray | None], ...]
+    latent: FloatArray
+    timings_ms: dict[str, float]
+    status: str
+    t_submit_ns: int
+
+
+class Presenter:
+    """Publishes results in capture order at `t_capture + delay` (adaptive delay, D25)."""
+
+    WINDOW = 90  # results used for the latency estimate (~3-5 s)
+    MARGIN_NS = 3_000_000
+    MAX_DELAY_NS = 400_000_000
+
+    def __init__(self, publish: Callable[[ProcessedFrame], None]) -> None:
+        self._publish = publish
+        self._cond = threading.Condition()
+        self._heap: list[tuple[int, ProcessedFrame]] = []
+        self._latencies: deque[int] = deque(maxlen=self.WINDOW)
+        self._stopped = False
+        self._thread = threading.Thread(target=self._run, name="presenter", daemon=True)
+        self.delay_ns = 0
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self, timeout_s: float = 2.0) -> None:
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout_s)
+
+    def add(self, result: ProcessedFrame) -> None:
+        with self._cond:
+            if self._stopped:
+                return
+            self._latencies.append(result.t_done_ns - result.t_capture_ns)
+            ordered = sorted(self._latencies)
+            p90 = ordered[min(int(len(ordered) * 0.9), len(ordered) - 1)]
+            self.delay_ns = min(p90 + self.MARGIN_NS, self.MAX_DELAY_NS)
+            heapq.heappush(self._heap, (result.seq, result))
+            self._cond.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._heap and not self._stopped:
+                    self._cond.wait()
+                if self._stopped:
+                    return
+                _, result = self._heap[0]
+                wait_ns = result.t_capture_ns + self.delay_ns - time.perf_counter_ns()
+                if wait_ns > 0:
+                    self._cond.wait(wait_ns / 1e9)  # an older result may arrive meanwhile
+                    continue
+                heapq.heappop(self._heap)
+            self._publish(result)
 
 
 class Pipeline:
@@ -69,32 +165,58 @@ class Pipeline:
         on_result: Callable[[ProcessedFrame], None] | None = None,
         *,
         detector: LazyModel[Detector] | None = None,
+        landmarker: LazyModel[Landmarker] | None = None,
         swapper: LazyModel[Swapper] | None = None,
+        extra_swappers: Sequence[LazyModel[Swapper]] = (),
         settings: PipelineSettings | None = None,
         on_error: Callable[[FaceSwapError], None] | None = None,
     ) -> None:
+        """`swapper` is the primary model (alignment, latent, one worker); every model in
+        `extra_swappers` (same model, other compute unit) adds one more generation worker."""
         self._input = input_slot
         self._output = output_slot
         self._on_result = on_result
         self._on_error = on_error
         self._detector = detector
         self._swapper = swapper
+        self._swappers = [swapper, *extra_swappers] if swapper is not None else []
         # Latent for the current source, computed once per source (identity-keyed).
         self._latent: tuple[SourceFace, FloatArray] | None = None
+        self._finder = FaceFinder()
+        self._landmarker = landmarker
+        self._outline_filters: dict[int, OneEuroFilter] = {}  # per track: 106-point smoothing
         self.settings = settings or PipelineSettings()
         self._reported: set[int] = set()  # ids of errors already reported (report once)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self.fps_meter = FpsMeter()
-        self.dropped_frames = 0  # captured frames skipped because processing was busy
+        self._pool: LatestJobPool[SwapJob] | None = None
+        self._presenter: Presenter | None = None
+        self._publish_lock = threading.Lock()
+        self._last_published = 0
+        self.fps_meter = FpsMeter()  # published frames per second
+        self.dropped_frames = 0  # captured frames skipped because the pipeline thread was busy
+        self.stale_results = 0  # swapped frames finished after a newer frame was published
 
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    @property
+    def dropped_jobs(self) -> int:
+        """Detected frames that no worker was free to swap (replaced by a newer frame)."""
+        return self._pool.dropped_jobs if self._pool is not None else 0
+
     def start(self) -> None:
         if self._thread is not None:
             raise RuntimeError("Pipeline can only be started once")
+        if self._swappers:
+            if len(self._swappers) > 1:
+                self._presenter = Presenter(self._publish)
+                self._presenter.start()
+            self._pool = LatestJobPool(
+                [self._make_handler(lazy) for lazy in self._swappers], name="swap"
+            )
+            self._pool.start()
         self._thread = threading.Thread(target=self._run, name="pipeline", daemon=True)
         self._thread.start()
 
@@ -104,35 +226,48 @@ class Pipeline:
             self._thread.join(timeout_s)
             if self._thread.is_alive():
                 logger.warning("Pipeline thread did not stop within %.1fs", timeout_s)
+        if self._pool is not None:
+            self._pool.stop(timeout_s)
+        if self._presenter is not None:
+            self._presenter.stop(timeout_s)
 
-    def process(self, frame: CapturedFrame) -> ProcessedFrame:
-        """Run all enabled stages on one frame (called from the pipeline thread)."""
+    @property
+    def presenter_delay_ms(self) -> float:
+        return self._presenter.delay_ns / 1e6 if self._presenter is not None else 0.0
+
+    def process(self, frame: CapturedFrame) -> ProcessedFrame | None:
+        """Run the per-frame stages (pipeline thread). Returns the result, or None when the frame
+        was handed to a swap worker (it publishes the result itself)."""
         settings = self.settings  # read once: consistent for the whole frame
         timings: dict[str, float] = {}
-        faces: tuple[DetectedFace, ...] = ()
+        faces: tuple[TrackedFace, ...] = ()
         status = ""
-        image = frame.image
 
         if settings.detect_faces and self._detector is not None:
             detector = self._detector.get()
             if detector is not None:
+                self._finder.tracker.smoothing = settings.smooth_landmarks
                 with timed(timings, "detect"):
-                    faces = tuple(detector.detect(image))
+                    faces = self._finder.find(detector, frame.image, frame.t_capture_ns / 1e9)
             elif (error := self._detector.error) is not None:
                 self._report(error)
                 status = "Face detector unavailable"
             else:
                 status = "Loading face detector…"
+        else:
+            self._finder.reset()  # stale tracks would match unrelated faces after a pause
 
         if settings.swap and settings.source is not None and faces and self._swapper is not None:
             swapper = self._swapper.get()
             if swapper is not None:
-                with timed(timings, "swap"):
-                    latent = self._latent_for(settings.source, swapper)
-                    image = image.copy()  # never modify the captured frame (Original view, M6)
-                    for face in faces:
-                        swapper.swap(image, face.kps, latent)
-            elif (error := self._swapper.error) is not None:
+                latent = self._latent_for(settings.source, swapper)
+                crops = self._align(frame, faces, swapper, settings, timings)
+                job = SwapJob(frame, faces, crops, latent, timings, status, time.perf_counter_ns())
+                if self._pool is not None and self._pool.is_running:
+                    self._pool.submit(job)
+                    return None
+                return self._run_job(swapper, job)
+            if (error := self._swapper.error) is not None:
                 self._report(error)
                 status = "Face swapper unavailable"
             else:
@@ -142,11 +277,108 @@ class Pipeline:
             seq=frame.seq,
             t_capture_ns=frame.t_capture_ns,
             t_done_ns=time.perf_counter_ns(),
-            image=image,
+            image=frame.image,
             timings_ms=timings,
             faces=faces,
             status=status,
         )
+
+    @staticmethod
+    def _run_job(swapper: Swapper, job: SwapJob) -> ProcessedFrame:
+        timings = dict(job.timings_ms)
+        timings["queue"] = (time.perf_counter_ns() - job.t_submit_ns) / 1e6
+        with timed(timings, "swap"):
+            image = job.frame.image.copy()  # never modify the captured frame (Original view, M6)
+            for crop, matrix, mask in job.crops:
+                paste_back(image, swapper.generate(crop, job.latent), matrix, mask)
+        return ProcessedFrame(
+            seq=job.frame.seq,
+            t_capture_ns=job.frame.t_capture_ns,
+            t_done_ns=time.perf_counter_ns(),
+            image=image,
+            timings_ms=timings,
+            faces=job.faces,
+            status=job.status,
+        )
+
+    def _align(
+        self,
+        frame: CapturedFrame,
+        faces: tuple[TrackedFace, ...],
+        swapper: Swapper,
+        settings: PipelineSettings,
+        timings: dict[str, float],
+    ) -> tuple[tuple[Frame, Matrix, FloatArray | None], ...]:
+        """Aligned crop, matrix and blend mask per face. Mask: face outline from landmarks
+        ("outline"; oval until the landmarks model is ready) or None = oval."""
+        outlines: list[NDArray[np.float32] | None] = [None] * len(faces)
+        if settings.mask_shape == "outline":
+            outlines = self._face_masks(frame, faces, settings.smooth_landmarks, timings)
+        crops = []
+        with timed(timings, "align"):
+            for face, outline in zip(faces, outlines, strict=True):
+                crop, matrix = swapper.align(frame.image, face.kps)
+                mask = None if outline is None else region_mask(outline, matrix, swapper.crop_size)
+                crops.append((crop, matrix, mask))
+        return tuple(crops)
+
+    def _face_masks(
+        self,
+        frame: CapturedFrame,
+        faces: tuple[TrackedFace, ...],
+        smooth: bool,
+        timings: dict[str, float],
+    ) -> list[NDArray[np.float32] | None]:
+        """Face outline per face (frame coords) from 106 landmarks, smoothed per track; None per
+        face while the landmarks model is unavailable (paste-back then uses the ellipse)."""
+        landmarker = self._landmarker.get() if self._landmarker is not None else None
+        if landmarker is None:
+            return [None] * len(faces)
+        live = {face.track_id for face in faces}
+        for track_id in [t for t in self._outline_filters if t not in live]:
+            del self._outline_filters[track_id]
+        outlines: list[NDArray[np.float32] | None] = []
+        t_s = frame.t_capture_ns / 1e9
+        with timed(timings, "landmarks"):
+            for face in faces:
+                points = landmarker.landmarks(frame.image, face.bbox)
+                if smooth:
+                    flt = self._outline_filters.setdefault(face.track_id, OneEuroFilter())
+                    points = flt(points, t_s, scale=float(face.bbox[2] - face.bbox[0]))
+                outlines.append(face_outline(points))
+        return outlines
+
+    def _make_handler(self, lazy: LazyModel[Swapper]) -> Callable[[SwapJob], None]:
+        primary = self._swapper
+
+        def handle(job: SwapJob) -> None:
+            # An extra model that is still loading (or failed) → use the primary one.
+            swapper = lazy.get() or (primary.get() if primary is not None else None)
+            if swapper is not None:
+                self._deliver(self._run_job(swapper, job))
+
+        return handle
+
+    def _deliver(self, result: ProcessedFrame) -> None:
+        if self._presenter is not None:
+            self._presenter.add(result)
+        else:
+            self._publish(result)
+
+    def _publish(self, result: ProcessedFrame) -> None:
+        """Thread-safe; keeps output in capture order (drops results older than the last one)."""
+        with self._publish_lock:
+            if result.seq <= self._last_published:
+                self.stale_results += 1
+                return
+            self._last_published = result.seq
+            try:
+                self._output.put(result)
+            except SlotClosedError:
+                return
+            self.fps_meter.tick()
+        if self._on_result is not None:
+            self._on_result(result)
 
     def _latent_for(self, source: SourceFace, swapper: Swapper) -> FloatArray:
         if self._latent is None or self._latent[0] is not source:
@@ -175,14 +407,10 @@ class Pipeline:
             last_seq = seq
             try:
                 result = self.process(frame)
-                self._output.put(result)
-            except SlotClosedError:
-                break
             except Exception:
                 # A bad frame must not kill the thread; log and keep going.
                 logger.exception("Error while processing frame %d", frame.seq)
                 continue
-            self.fps_meter.tick()
-            if self._on_result is not None:
-                self._on_result(result)
+            if result is not None:
+                self._deliver(result)
         logger.info("Pipeline thread stopped")

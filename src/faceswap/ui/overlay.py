@@ -14,9 +14,10 @@ def format_overlay(
 ) -> list[str]:
     fmt = stats.capture_format
     size = f"{fmt.width}x{fmt.height}" if fmt else "?"
+    dropped = stats.dropped_frames + stats.dropped_jobs
     lines = [
         f"Camera   {stats.capture_fps:5.1f} fps  {size}",
-        f"Process  {stats.process_fps:5.1f} fps  dropped {stats.dropped_frames}",
+        f"Process  {stats.process_fps:5.1f} fps  dropped {dropped}",
         f"Display  {display_fps:5.1f} fps",
         f"Latency  {latency_ms:5.1f} ms  capture->display",
     ]

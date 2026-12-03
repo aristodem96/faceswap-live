@@ -7,7 +7,7 @@ stats(). Models (e.g. the detector) are shared across sessions and passed in.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from faceswap.core.capture import (
@@ -20,6 +20,7 @@ from faceswap.core.capture import (
 from faceswap.core.detector import Detector
 from faceswap.core.errors import FaceSwapError
 from faceswap.core.frame_slot import LatestSlot
+from faceswap.core.landmarks import Landmarker
 from faceswap.core.models import LazyModel
 from faceswap.core.pipeline import Pipeline, PipelineSettings, ProcessedFrame
 from faceswap.core.swapper import Swapper
@@ -33,6 +34,7 @@ class SessionStats:
     process_fps: float
     dropped_frames: int
     capture_format: CaptureFormat | None
+    dropped_jobs: int = 0  # detected frames no swap worker was free for
 
 
 class LiveSession:
@@ -52,7 +54,9 @@ class LiveSession:
         on_started: Callable[[CaptureFormat], None] | None = None,
         source_factory: VideoSourceFactory = open_avfoundation,
         detector: LazyModel[Detector] | None = None,
+        landmarker: LazyModel[Landmarker] | None = None,
         swapper: LazyModel[Swapper] | None = None,
+        extra_swappers: Sequence[LazyModel[Swapper]] = (),
         settings: PipelineSettings | None = None,
     ) -> None:
         self._frames: LatestSlot[CapturedFrame] = LatestSlot()
@@ -71,7 +75,9 @@ class LiveSession:
             self._results,
             on_result=on_result,
             detector=detector,
+            landmarker=landmarker,
             swapper=swapper,
+            extra_swappers=extra_swappers,
             settings=settings,
             on_error=on_error,
         )
@@ -106,4 +112,5 @@ class LiveSession:
             process_fps=self.pipeline.fps_meter.fps,
             dropped_frames=self.pipeline.dropped_frames,
             capture_format=self.capture.format,
+            dropped_jobs=self.pipeline.dropped_jobs,
         )

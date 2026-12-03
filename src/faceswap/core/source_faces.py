@@ -11,9 +11,12 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from faceswap.core.align import align_face
 from faceswap.core.detector import MODEL_PACK, DetectedFace, Detector
 from faceswap.core.errors import ImageReadError, ModelLoadError, NoFaceFoundError
+from faceswap.core.face_finder import ROI_SCALE, roi_box, shifted
 from faceswap.core.models import LazyModel, require_files
+from faceswap.core.tracker import IOU_MATCH, iou
 
 logger = logging.getLogger(__name__)
 
@@ -53,9 +56,7 @@ class FaceEmbedder:
             raise ModelLoadError(f"Cannot initialize face recognizer from {path}: {exc}") from exc
 
     def embed(self, image: NDArray[np.uint8], kps: NDArray[np.float32]) -> NDArray[np.float32]:
-        from insightface.utils.face_align import norm_crop
-
-        aligned = norm_crop(image, kps, self._model.input_size[0])
+        aligned, _ = align_face(image, kps, self._model.input_size[0])
         feat = self._model.get_feat(aligned).astype(np.float32).ravel()
         result: NDArray[np.float32] = feat / np.linalg.norm(feat)
         return result
@@ -87,6 +88,18 @@ def make_thumbnail(image: NDArray[np.uint8], face: DetectedFace) -> NDArray[np.u
     return np.ascontiguousarray(thumb, dtype=np.uint8)
 
 
+def refine_in_roi(image: NDArray[np.uint8], face: DetectedFace, detector: Detector) -> DetectedFace:
+    """Re-detect inside a ROI around `face`: the small detector input (320) then covers just the
+    face, so landmarks — and the identity embedding — are more precise than from the full photo."""
+    h, w = image.shape[:2]
+    x0, y0, x1, y1 = roi_box(face, w, h, ROI_SCALE)
+    found = [shifted(f, x0, y0) for f in detector.detect(image[y0:y1, x0:x1])]
+    if not found:
+        return face
+    best = max(found, key=lambda f: iou(f.bbox, face.bbox))
+    return best if iou(best.bbox, face.bbox) >= IOU_MATCH else face
+
+
 def read_image(path: Path) -> NDArray[np.uint8]:
     image = cv2.imread(str(path), cv2.IMREAD_COLOR)
     if image is None:
@@ -102,7 +115,7 @@ def load_source_face(path: Path, detector: Detector, embedder: Embedder) -> Sour
         raise NoFaceFoundError(
             f"No face found in {path.name}. Use a clear, frontal, well-lit photo of one face."
         )
-    face = _largest(faces)
+    face = refine_in_roi(image, _largest(faces), detector)
     embedding = embedder.embed(image, face.kps)
     logger.info("Source face loaded from %s (%d face(s) in photo)", path, len(faces))
     return SourceFace(

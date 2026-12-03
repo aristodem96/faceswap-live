@@ -1,9 +1,18 @@
-"""Face swap with inswapper_128: align → ONNX → paste back into a ROI only.
+"""Face swap models behind one adapter interface (`Swapper`, DECISIONS D24), plus paste-back.
 
-We use insightface's alignment (`norm_crop2`) but not `INSwapper.get()`: that recomputes the
-source latent every call and pastes back with several full-frame (1280x720) warps, erosions and
-blurs. Here the source latent is computed once per source and the soft blend mask is built once
-in 128x128 crop space, then warped only into the face's bounding ROI (DECISIONS D18).
+A swap is three steps; only `generate` is model-heavy:
+
+    swapper.align(frame, kps)        → aligned crop (model's size/template) + frame→crop matrix
+    swapper.generate(crop, latent)   → swapped crop (the ONNX call, ~56 ms for inswapper FP16)
+    paste_back(frame, face, matrix)  → blend into the frame ROI with a soft elliptical mask
+
+Each model has its own crop size, alignment template, input normalization and source
+representation (`source_latent`), so all of that lives in the adapter; the pipeline, masks and
+paste-back only see crops + matrices. Implemented: inswapper_128 (`InswapperSwapper`).
+
+We don't use insightface's `INSwapper.get()`: it recomputes the source latent per call and pastes
+back with several full-frame (1280x720) warps/erosions/blurs. Here the latent is computed once per
+source and a soft 128x128 blend mask is built once and warped into the face ROI only (D18).
 """
 
 from __future__ import annotations
@@ -11,6 +20,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -18,37 +28,63 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from faceswap.core.align import align_face
 from faceswap.core.errors import ModelLoadError
-from faceswap.core.models import LazyModel, require_files
+from faceswap.core.models import require_files
 
 logger = logging.getLogger(__name__)
 
 INSWAPPER_FILE = "inswapper_128.onnx"
+INSWAPPER_FP16_FILE = "inswapper_128_fp16.onnx"  # built locally by scripts/convert_fp16.py
+EMAP_INITIALIZER = "buff2fs"  # unused-in-graph initializer: ArcFace embedding → swap latent
 CROP_SIZE = 128
-# Measured (D18): MLProgram on GPU 66 ms, same output as CPU; NeuralNetwork 91 ms with visible
-# FP16 error; CPU EP 732 ms. ANE is not used by the FP32 MLProgram.
+# Measured (D18, D20): MLProgram on GPU — FP32 66 ms, FP16 56 ms (same quality); NeuralNetwork
+# 91 ms; Neural Engine 120 ms (FP16) / 298 ms (FP32); CPU EP 732 ms.
 COREML_OPTIONS = {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}
 
 FloatArray = NDArray[np.float32]
+Provider = str | tuple[str, dict[str, str]]
 Frame = NDArray[np.uint8]
 
 
+Matrix = NDArray[np.float64]
+
+
 class Swapper(Protocol):
+    """Adapter for one face-swap model. `generate` must be safe to call from several threads."""
+
+    @property
+    def name(self) -> str: ...
+    @property
+    def crop_size(self) -> int: ...
+    def align(self, frame: Frame, kps: FloatArray) -> tuple[Frame, Matrix]: ...
     def source_latent(self, embedding: FloatArray) -> FloatArray: ...
-    def swap(self, frame: Frame, kps: FloatArray, latent: FloatArray) -> None: ...
+    def generate(self, aligned: Frame, latent: FloatArray) -> Frame: ...
 
 
-def make_blend_mask(size: int = CROP_SIZE, erode: int = 12, blur: int = 13) -> FloatArray:
-    """Soft square mask in crop space: 0 at the border (hides inswapper edge artifacts), 1 inside.
+@lru_cache(maxsize=8)
+def face_mask(size: int) -> FloatArray:
+    """Soft elliptical mask in aligned-crop space (ArcFace-style template), computed once per size.
 
-    Equivalent to insightface's paste-back mask (erode ≈ size/10, blur ≈ size/20 in face pixels),
-    but computed once instead of per frame at full resolution.
+    Covers brows to chin and cheek to cheek; hair, ears and background around the face stay from
+    the camera frame. A square mask (M3) pasted the model's re-rendered background/hair corners
+    too, which showed up as visible square edges (DECISIONS D24).
     """
+    s = size / 128.0
     mask = np.zeros((size, size), np.float32)
-    mask[2:-2, 2:-2] = 1.0  # inswapper output has a dark 1-2 px frame
-    eroded = cv2.erode(mask, np.ones((erode, erode), np.uint8))
-    blurred = cv2.GaussianBlur(eroded, (blur, blur), 0)
-    return np.asarray(blurred, dtype=np.float32)
+    center = (round(64 * s), round(74 * s))
+    axes = (round(38 * s), round(50 * s))  # + blur ≈ cheek to cheek, ears stay outside
+    cv2.ellipse(mask, center, axes, 0, 0, 360, 1.0, -1, lineType=cv2.LINE_AA)
+    soft = np.clip(np.asarray(cv2.GaussianBlur(mask, (0, 0), 4 * s), np.float32), 0.0, 1.0)
+    border = max(round(2 * s), 1)  # inswapper output has a dark 1-2 px frame
+    soft[:border], soft[-border:], soft[:, :border], soft[:, -border:] = 0, 0, 0, 0
+    soft.setflags(write=False)
+    return soft
+
+
+# outline: 106-landmark face contour (D26). The M3 square mask was removed: its soft edge always
+# runs across the ears (half-transparent ears), see DECISIONS D28.
+MASK_SHAPES = ("outline", "oval")
 
 
 def crop_roi(
@@ -68,11 +104,15 @@ def crop_roi(
     return x0, y0, x1, y1
 
 
-def paste_back(frame: Frame, face: Frame, matrix: NDArray[Any], mask: FloatArray) -> None:
+def paste_back(
+    frame: Frame, face: Frame, matrix: NDArray[Any], mask: FloatArray | None = None
+) -> None:
     """Blend `face` (crop space, BGR) into `frame` in place, touching only the face ROI.
 
-    `matrix` maps frame → crop (as returned by norm_crop2).
+    `matrix` maps frame → crop (as returned by `Swapper.align`).
     """
+    if mask is None:
+        mask = face_mask(face.shape[0])
     inverse = cv2.invertAffineTransform(matrix)
     h, w = frame.shape[:2]
     roi_box = crop_roi(inverse, face.shape[0], w, h)
@@ -91,26 +131,47 @@ def paste_back(frame: Frame, face: Frame, matrix: NDArray[Any], mask: FloatArray
     roi[:] = np.clip(blended + 0.5, 0, 255).astype(np.uint8)
 
 
-class FaceSwapper:
+def swap_face(swapper: Swapper, frame: Frame, kps: FloatArray, latent: FloatArray) -> None:
+    """Synchronous align → generate → paste for one face (frame modified in place)."""
+    aligned, matrix = swapper.align(frame, kps)
+    paste_back(frame, swapper.generate(aligned, latent), matrix)
+
+
+def load_emap(model_path: Path) -> FloatArray:
+    import onnx
+    from onnx import numpy_helper
+
+    for init in onnx.load(str(model_path)).graph.initializer:
+        if init.name == EMAP_INITIALIZER:
+            return np.asarray(numpy_helper.to_array(init), dtype=np.float32)
+    raise ModelLoadError(f"{model_path.name}: initializer {EMAP_INITIALIZER!r} (emap) not found")
+
+
+class InswapperSwapper:
+    """inswapper_128 (insightface): 128x128 crop, ArcFace template shifted +8 px, RGB [0, 1] input,
+    source = ArcFace embedding projected by the model's emap (`buff2fs`) and normalized."""
+
+    crop_size = CROP_SIZE
+
     def __init__(
-        self, model_path: Path, *, providers: list[str | tuple[str, dict[str, str]]] | None = None
+        self,
+        model_path: Path,
+        *,
+        providers: list[Provider] | None = None,
     ) -> None:
         require_files(model_path.parent, [model_path.name])
-        import onnx
         import onnxruntime as ort
-        from onnx import numpy_helper
 
         t0 = time.perf_counter()
         try:
-            # The last initializer is "emap": maps an ArcFace embedding to the swap latent.
-            graph = onnx.load(str(model_path)).graph
-            self._emap: FloatArray = numpy_helper.to_array(graph.initializer[-1]).astype(np.float32)
-            del graph
+            self._emap = load_emap(model_path)
             options = ort.SessionOptions()
             options.log_severity_level = 3
             if providers is None:
                 providers = [("CoreMLExecutionProvider", COREML_OPTIONS), "CPUExecutionProvider"]
             self._session = ort.InferenceSession(str(model_path), options, providers=providers)
+        except ModelLoadError:
+            raise
         except Exception as exc:
             raise ModelLoadError(
                 f"Cannot initialize face swapper from {model_path}: {exc}"
@@ -118,11 +179,17 @@ class FaceSwapper:
         inputs = self._session.get_inputs()
         self._target_name = inputs[0].name
         self._source_name = inputs[1].name
-        self._mask = make_blend_mask()
+        self.name = model_path.name
         self.providers: list[str] = list(self._session.get_providers())
         logger.info(
-            "Face swapper ready in %.1fs, providers=%s", time.perf_counter() - t0, self.providers
+            "Face swapper %s ready in %.1fs, providers=%s",
+            self.name,
+            time.perf_counter() - t0,
+            self.providers,
         )
+
+    def align(self, frame: Frame, kps: FloatArray) -> tuple[Frame, Matrix]:
+        return align_face(frame, kps, CROP_SIZE)
 
     def source_latent(self, embedding: FloatArray) -> FloatArray:
         """Normalized ArcFace embedding (512,) → model input latent (1, 512). Once per source."""
@@ -130,24 +197,12 @@ class FaceSwapper:
         latent /= np.linalg.norm(latent)
         return latent.astype(np.float32)
 
-    def swap(self, frame: Frame, kps: FloatArray, latent: FloatArray) -> None:
-        """Replace the face with landmarks `kps` in `frame` (modified in place)."""
-        from insightface.utils.face_align import norm_crop2
-
-        aligned, matrix = norm_crop2(frame, kps, CROP_SIZE)
+    def generate(self, aligned: Frame, latent: FloatArray) -> Frame:
+        """Aligned 128x128 BGR crop → swapped 128x128 BGR crop. Thread-safe (ORT run())."""
         blob = cv2.dnn.blobFromImage(
             aligned, 1.0 / 255.0, (CROP_SIZE, CROP_SIZE), (0.0, 0.0, 0.0), swapRB=True
         )
         pred = self._session.run(None, {self._target_name: blob, self._source_name: latent})[0]
         # (1, 3, 128, 128) RGB [0, 1] → (128, 128, 3) BGR uint8
-        face = np.clip(pred[0].transpose(1, 2, 0)[..., ::-1] * 255.0 + 0.5, 0, 255).astype(np.uint8)
-        paste_back(frame, np.ascontiguousarray(face), matrix, self._mask)
-
-
-def lazy_face_swapper(models_dir: Path) -> LazyModel[Swapper]:
-    path = models_dir / INSWAPPER_FILE
-
-    def load() -> Swapper:
-        return FaceSwapper(path)
-
-    return LazyModel("face swapper", load)
+        face = np.clip(pred[0].transpose(1, 2, 0)[..., ::-1] * 255.0 + 0.5, 0, 255)
+        return np.ascontiguousarray(face, dtype=np.uint8)

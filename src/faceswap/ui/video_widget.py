@@ -94,7 +94,9 @@ class VideoWidget(QWidget):
             painter.setPen(QPen(QColor(0, 255, 120), 2))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(rect)
-            painter.drawText(rect.topLeft() + QPointF(2, -4), f"{face.score:.2f}")
+            track = getattr(face, "track_id", None)
+            label = f"#{track} {face.score:.2f}" if track is not None else f"{face.score:.2f}"
+            painter.drawText(rect.topLeft() + QPointF(2, -4), label)
             painter.setPen(Qt.PenStyle.NoPen)
             for (x, y), color in zip(face.kps, KPS_COLORS, strict=False):
                 painter.setBrush(color)

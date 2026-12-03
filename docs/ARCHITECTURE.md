@@ -1,6 +1,7 @@
 # Architecture
 
-Status: M3 implemented (capture → pipeline[detect → swap] → UI). Later modules are still design.
+Status: M4 implemented (capture → pipeline[find faces → track → align] → swap worker(s) → UI).
+Later modules are still design.
 
 ## Goals that shape the design
 1. Low latency over completeness: always process the *newest* frame; drop stale ones.
@@ -21,12 +22,27 @@ Status: M3 implemented (capture → pipeline[detect → swap] → UI). Later mod
                                                      │ Output thread    │──▶ pyvirtualcam (RGB)
                                                      │ (sinks)          │──▶ VideoWriter (mp4, BGR)
                                                      └──────────────────┘
+
+Inside processing (M4, D23–D25):
+
+  pipeline thread: FaceFinder (ROI detection per tracked face + full scan every 10 frames)
+                 ─▶ FaceTracker (ids, One Euro smoothing) ─▶ Swapper.align ─▶ SwapJob
+                                                   │ LatestJobPool (1 pending job, newest wins)
+                    ┌──────────────────────────────┴───────────────────────────┐
+                    ▼                                                          ▼
+         swap worker 0 (GPU)                                 swap worker 1 (Neural Engine,
+         generate + paste frame N                            "Smooth" mode only)
+                    └──────────────▶ publish in capture order ◀─────────────────┘
+                                     (Presenter: capture + D when >1 worker)
 ```
 
 - **Capture thread** (`core/capture.py`): reads continuously so the camera buffer never backs up;
   each frame overwrites the slot. Never blocks on consumers.
 - **Processing thread** (`core/pipeline.py`): waits for a frame with `seq > last_seq`, processes it,
   publishes the result. If it is slower than the camera, intermediate frames are simply skipped.
+- **Swap worker threads** (`core/job_pool.py`): one per compute unit (GPU; + Neural Engine in
+  "Smooth" mode). Each takes the newest job, generates + pastes that same frame and publishes.
+  Every output frame is swapped from itself (D24).
 - **UI thread**: the Qt bridge (`ui/bridge.py`) gets a callback from the pipeline and emits a Qt
   signal (queued connection) carrying only a notification; the UI then reads the latest result.
   Repaints never queue up — at most one pending.
@@ -43,20 +59,19 @@ Status: M3 implemented (capture → pipeline[detect → swap] → UI). Later mod
 | Stage | Object | Format |
 |---|---|---|
 | Capture | `CapturedFrame(seq, t_capture_ns, image)` | `uint8 (720,1280,3)` BGR, C-contiguous |
-| Detection input | full frame | SCRFD resizes internally to det_size×det_size (letterboxed) |
-| Detection output | `Face` (insightface) | bbox `float32 (4,)`, kps `float32 (5,2)` in **full-frame** coords |
-| Swap input | aligned crop | `(128,128,3)` via affine `M` from kps (insightface `norm_crop`) |
+| Detection input | ROI around a tracked face, or full frame | SCRFD letterboxes to 320×320 |
+| Detection output | `TrackedFace` | bbox `float32 (4,)`, kps `float32 (5,2)` in **full-frame** coords, smoothed, `track_id` |
+| Swap input | aligned crop | `(128,128,3)` via similarity `M` from kps (`core/align.py`, Umeyama) |
 | Swap model I/O | ONNX tensors | target `float32 (1,3,128,128)` RGB [0,1]; source latent `float32 (1,512)` |
 | Paste-back | ROI of full frame | BGR uint8; mask warped from 128×128 crop space into the ROI only |
 | Swap output | copy of the frame | the captured frame is never modified (Original view in M6) |
 | Mouth mask | ROI | original-frame mouth region blended with feathered mask |
 | Enhancer | face crop | e.g. `(512,512,3)` RGB float, back to BGR ROI |
 | Result | `ProcessedFrame(seq, image, faces, timings, t_capture_ns)` | BGR `uint8 (720,1280,3)` |
-| UI | `QImage` | `Format_BGR888` (avoids a cvtColor) or RGB888 — decide in M1 |
+| UI | `QImage` | `Format_BGR888` (zero-copy, no cvtColor) |
 | Virtual cam | pyvirtualcam | RGB `uint8 (H,W,3)` |
 | Recorder | `cv2.VideoWriter` | BGR `uint8` |
 
-Exact model tensor layouts are to be verified against the installed insightface/onnx files in M2/M3.
 
 ## Modules
 
@@ -71,20 +86,27 @@ Exact model tensor layouts are to be verified against the installed insightface/
 - `core/session.py` — `LiveSession`: owns slots + capture + pipeline; the only object the UI drives.
 - `core/errors.py` — `FaceSwapError`, `CameraError`, permission hint text.
 - `core/frame_slot.py` — generic `LatestSlot[T]`.
-- `core/models.py` — model paths, existence checks, `ModelNotFoundError`, providers/session options.
 - `core/models.py` — models dir resolution, `require_files()` → `ModelNotFoundError`,
   `LazyModel[T]` (loads once in a background thread; `get()` never blocks).
-- `core/detector.py` — `FaceDetector` (insightface FaceAnalysis, detection only, single det_size,
-  CoreML), `DetectedFace(bbox, kps, score)` in frame pixels, `lazy_face_detector()`. Landmark
-  module only when mouth mask needs it (M5).
-- `core/tracker.py` — keeps last faces between detections, smooths kps (EMA), decides when to re-detect.
+- `core/detector.py` — `FaceDetector` (insightface FaceAnalysis, detection only, det_size 320,
+  CoreML MLProgram on the Neural Engine), `DetectedFace(bbox, kps, score)` in frame pixels,
+  `lazy_face_detector()`. Landmark module only when mouth mask needs it (M5).
+- `core/face_finder.py` — `FaceFinder`: where to detect (ROI per tracked face, periodic full scan).
+- `core/tracker.py` — `FaceTracker` (IoU matching → stable `track_id`, coasting for 2 missed frames),
+  `OneEuroFilter` (shared alpha per face, speed in face widths/s), `TrackedFace`.
+- `core/align.py` — ArcFace template + Umeyama similarity (`estimate_norm`, `align_face`).
+- `core/landmarks.py` — `FaceLandmarker` (2d106det), `face_outline()`, `region_mask()` (D26).
 - `core/source_faces.py` — `SourceFace(path, embedding, thumbnail, faces_in_photo)`;
   `FaceEmbedder` (ArcFace w600k_r50, CPU); `load_source_face()` (largest face). Once per photo.
-- `core/swapper.py` — `FaceSwapper` (inswapper on CoreML MLProgram/GPU, `source_latent()` once per
-  source, `swap()` = norm_crop2 → ONNX → ROI-only paste-back with a precomputed 128×128 soft mask).
+- `core/swapper.py` — `FaceSwapper` (inswapper FP16 on CoreML MLProgram/GPU; `source_latent()` once
+  per source; `generate(aligned, latent)`), `paste_back()` (ROI only, precomputed 128×128 soft
+  mask, elliptical), `swap_face()`; `Swapper` is the per-model adapter (D24).
+- `core/job_pool.py` — `LatestJobPool` (N worker threads, newest job wins).
+- `core/swap_models.py` — registry of selectable swap models (`SWAP_MODELS`, files present only).
+- `core/model_hub.py` — `PERFORMANCE_MODES`, `ModelHub` (creates + caches LazyModels per choice).
 - `core/mouth_mask.py` — mask geometry + blending (pure numpy/OpenCV, unit-tested).
 - `core/enhancer.py` — optional GFPGAN/CodeFormer ONNX.
-- `core/pipeline.py` — `Pipeline`: owns the processing thread, applies stages per config, timings.
+- `core/pipeline.py` — `Pipeline` (processing thread, SwapJob, publish in order), `Presenter`.
 - `output/virtual_cam.py`, `output/recorder.py` — sinks implementing a small `FrameSink` protocol.
 - `ui/main_window.py`, `ui/widgets/*`, `ui/bridge.py` — Qt only, no processing logic.
 - `utils/fps.py`, `utils/timing.py`, `utils/image.py`.

@@ -70,6 +70,8 @@ Threads: **capture** → latest-frame slot → **processing** → result slot �
 4. When there are real trade-offs, list options briefly and recommend one; log it in `docs/DECISIONS.md`.
 5. At the end of a milestone: update `docs/PLAN.md` checkboxes, then commit
    (conventional style: `feat:`, `fix:`, `perf:`, `docs:`, `chore:`, `test:`).
+   The user is the sole author: **no `Co-Authored-By` or any AI attribution lines** in commit
+   messages or PR descriptions.
 6. Don't invent library APIs. Verify with `uv run python -c "import x; help(x.y)"` or docs.
 
 ## macOS / Apple Silicon specifics

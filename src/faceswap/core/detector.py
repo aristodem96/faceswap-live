@@ -1,7 +1,12 @@
 """Face detection: insightface SCRFD (`det_10g` from buffalo_l) behind a small typed API.
 
-Measured on M3 Pro, 1280x720 frame (DECISIONS D14): CoreML 640x640 ≈ 11 ms, CPU ≈ 66 ms.
 insightface's default det_size runs TWO scales (128 + 640) per frame — we always pass one size.
+
+Runs on the Neural Engine (DECISIONS D23): on the GPU it is faster alone (10 ms @640) but has to
+wait behind the ~56 ms swap generations sharing the GPU (45 ms p50, 64 ms p95). On the ANE it is
+unaffected by the swap: 11 ms @320 full frame, and the pipeline mostly detects in a small ROI around
+tracked faces (core.face_finder), where 320 input gives better landmark precision than 640 on the
+full frame.
 """
 
 from __future__ import annotations
@@ -22,7 +27,13 @@ logger = logging.getLogger(__name__)
 
 MODEL_PACK = "buffalo_l"  # subdirectory of the models dir (scripts/download_models.py)
 DETECTION_MODEL = "det_10g.onnx"
-DEFAULT_PROVIDERS = ("CoreMLExecutionProvider", "CPUExecutionProvider")
+DEFAULT_DET_SIZE = 320
+COREML_OPTIONS = {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndNeuralEngine"}
+Provider = str | tuple[str, dict[str, str]]
+DEFAULT_PROVIDERS: tuple[Provider, ...] = (
+    ("CoreMLExecutionProvider", COREML_OPTIONS),
+    "CPUExecutionProvider",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,10 +56,10 @@ class FaceDetector:
         self,
         model_dir: Path,
         *,
-        det_size: int = 640,
+        det_size: int = DEFAULT_DET_SIZE,
         det_thresh: float = 0.5,
         max_faces: int = 0,
-        providers: tuple[str, ...] = DEFAULT_PROVIDERS,
+        providers: tuple[Provider, ...] = DEFAULT_PROVIDERS,
     ) -> None:
         if det_size % 32 != 0 or det_size <= 0:
             raise ValueError(f"det_size must be a positive multiple of 32, got {det_size}")
@@ -96,8 +107,27 @@ class FaceDetector:
         return faces
 
 
+DETECTOR_DEVICES = ("ane", "gpu", "cpu")
+
+
+def detector_providers(device: str) -> tuple[Provider, ...]:
+    """ "ane" (default; free of the GPU swap), "gpu" (fastest alone, but queues behind swaps),
+    "cpu" (when both GPU and Neural Engine generate faces, D25)."""
+    if device == "cpu":
+        return ("CPUExecutionProvider",)
+    units = "CPUAndGPU" if device == "gpu" else "CPUAndNeuralEngine"
+    return (
+        ("CoreMLExecutionProvider", {**COREML_OPTIONS, "MLComputeUnits": units}),
+        "CPUExecutionProvider",
+    )
+
+
 def lazy_face_detector(
-    models_dir: Path, *, det_size: int = 640, det_thresh: float = 0.5
+    models_dir: Path,
+    *,
+    det_size: int = DEFAULT_DET_SIZE,
+    det_thresh: float = 0.5,
+    device: str = "ane",
 ) -> LazyModel[Detector]:
     """A detector that loads in the background on first request (CoreML init takes seconds).
 
@@ -106,6 +136,8 @@ def lazy_face_detector(
     pack_dir = models_dir / MODEL_PACK
 
     def load() -> Detector:
-        return FaceDetector(pack_dir, det_size=det_size, det_thresh=det_thresh)
+        return FaceDetector(
+            pack_dir, det_size=det_size, det_thresh=det_thresh, providers=detector_providers(device)
+        )
 
     return LazyModel("face detector", load)

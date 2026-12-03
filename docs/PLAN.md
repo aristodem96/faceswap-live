@@ -46,15 +46,22 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Visual check by user: swap works, no visible seams; overlay 12.8 fps, swap 66 ms, detect 11 ms, latency 112 ms
 
 ## M4 — Performance ≥25 FPS @720p
-- [ ] `scripts/benchmark.py` (camera or video file, warm-up, p50/p95 per stage)
-- [ ] Profile baseline; confirm CoreML is really used per session (node partitioning)
-- [ ] Detection on downscaled copy; configurable det size
-- [ ] Detect every N frames + tracking/kps smoothing between detections
-- [ ] ROI-only paste-back, buffer reuse, minimize color conversions/copies
-- [ ] Compare CoreML options vs CPU EP per model; pick best
-- [ ] Get inswapper well below 66 ms: FP16 model for the Neural Engine (convert locally or download; ask first), pipelining detect/swap (see D18)
-- [ ] Check CoreML reduced precision (FP16) doesn't visibly degrade swap quality vs CPU (see D10)
-- [ ] Reach ≥25 FPS (document numbers in DECISIONS)
+- [x] `scripts/benchmark.py` (synthetic moving face or camera, warm-up, p50/p95 per stage)
+- [x] Profile baseline; confirm CoreML is really used per session (D18, D23)
+- [x] Smaller detector input (320) + detection in ROIs around tracked faces (D23)
+- [x] Tracking with stable ids + One Euro landmark smoothing; full-frame scan every 10 frames
+  (replaces "detect every N frames": ROI detection is cheap enough for every frame)
+- [x] ROI-only paste-back (M3), own alignment without scikit-image (D21)
+- [x] Compare CoreML options vs CPU EP per model; pick best (D18, D20, D23)
+- [x] inswapper: FP16 model built locally (56 ms) (D20); async re-paste tried and rejected (D22)
+- [x] Frame-exact pipelined swap (detect N+1 ‖ swap N), elliptical mask, swap-model adapters (D24)
+- [x] Performance modes in the UI: Low latency (GPU) / Smooth (GPU + Neural Engine) (D25)
+- [x] Model selector in the UI (models whose files exist)
+- [x] Face-outline blend mask from 106 landmarks; mask shape selector (outline/oval) (D26, D27, D28)
+- [x] FP16 quality equals FP32 (identity 0.852 vs 0.851, pixel diff ≤ 1) (D20)
+- [x] Target revised: ≥25 FPS is not reachable with inswapper on M3 Pro without temporal tricks
+  (D22, D25): 17 fps / ~90 ms (low latency) or ~23.5 fps / ~175 ms (smooth). Accepted after a
+  visual check on the camera (2026-12-03).
 
 ## M5 — Mouth mask
 - [ ] Mouth region from 106-point landmarks (only computed when enabled)
@@ -97,8 +104,11 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
   detector load 4.5 s (CoreML compile) in background.
 - M3 baseline (FaceTime camera, 1 face): process 13.5 fps (camera 30), swap p50 65 ms, detect 10 ms,
   capture->processed 93 ms. inswapper FP32 on CoreML GPU is the bottleneck → M4.
-- insightface `face_align.estimate_norm` uses `SimilarityTransform.estimate`, deprecated in
-  scikit-image 0.26 and removed in 2.2 → FutureWarning; replace with our own alignment in M4 or pin
-  scikit-image < 2.2.
+- M4 synthetic benchmark (`scripts/benchmark.py`, 1 face, 1280x720@30): low latency 17.0 fps,
+  latency p50 87 ms; smooth (`--ane-worker --detector gpu`) 23.5 fps, presenter delay ~180 ms.
+- insightface `FaceAnalysis` creates CoreML sessions for every model in buffalo_l before ignoring
+  them (~1 s of startup); load det_10g via `model_zoo.get_model` instead (M10).
+- All face alignment (live frames and source photos) is `core/align.py`; the scikit-image
+  FutureWarning from insightface's `estimate_norm` is gone (D21).
 - OpenCV prints a harmless "out device of bound" line to stderr when probing; it bypasses
   `cv2.utils.logging` (native AVFoundation backend output).

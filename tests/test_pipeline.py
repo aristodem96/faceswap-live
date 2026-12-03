@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import threading
+import time
+from typing import Any
+
 import numpy as np
 
 from faceswap.config import AppConfig
@@ -8,10 +12,10 @@ from faceswap.core.detector import Detector
 from faceswap.core.errors import FaceSwapError, ModelNotFoundError
 from faceswap.core.frame_slot import LatestSlot
 from faceswap.core.models import LazyModel
-from faceswap.core.pipeline import Pipeline, PipelineSettings, pipeline_settings
+from faceswap.core.pipeline import Pipeline, PipelineSettings, ProcessedFrame, pipeline_settings
 from faceswap.core.source_faces import SourceFace
 from faceswap.core.swapper import Swapper
-from tests.fakes import FakeDetector, FakeSwapper
+from tests.fakes import FakeDetector, FakeSwapper, wait_until
 
 
 def frame(seq: int = 1) -> CapturedFrame:
@@ -163,3 +167,160 @@ def test_swapper_loading_and_failure_status() -> None:
     assert r.status == "Face swapper unavailable"
     assert int(r.image.max()) == 0
     assert len(errors) == 1
+
+
+def test_faces_keep_track_id_and_tracker_resets_when_detection_stops() -> None:
+    pipeline = make_pipeline(ready(FakeDetector()))
+    first = pipeline.process(frame(1)).faces
+    second = pipeline.process(CapturedFrame(2, 33_000_000, frame().image)).faces
+    assert first[0].track_id == second[0].track_id == 1
+    pipeline.settings = PipelineSettings(detect_faces=False)
+    pipeline.process(frame(3))
+    pipeline.settings = PipelineSettings(detect_faces=True)
+    assert pipeline.process(frame(4)).faces[0].track_id == 2
+
+
+def test_pipeline_settings_pass_smoothing_flag() -> None:
+    config = AppConfig(smooth_landmarks=False)
+    assert pipeline_settings(config, None).smooth_landmarks is False
+
+
+def test_inline_swap_generates_every_frame_from_itself() -> None:
+    swapper = FakeSwapper()
+    pipeline = make_pipeline(ready(FakeDetector()), swapper=ready(swapper))
+    pipeline.settings = PipelineSettings(detect_faces=True, swap=True, source=make_source())
+    for seq in (1, 2, 3):
+        result = pipeline.process(frame(seq))
+        assert result is not None and int(result.image.max()) == 255
+    assert swapper.generated == 3
+    assert {"detect", "align", "queue", "swap"} <= set(result.timings_ms)
+
+
+class SlowSwapper(FakeSwapper):
+    def generate(self, aligned: Any, latent: Any) -> Any:
+        time.sleep(0.03)
+        return super().generate(aligned, latent)
+
+
+def test_workers_swap_in_parallel_and_publish_in_order() -> None:
+    published: list[int] = []
+    lock = threading.Lock()
+
+    def on_result(result: ProcessedFrame) -> None:
+        with lock:
+            published.append(result.seq)
+
+    inp: LatestSlot[CapturedFrame] = LatestSlot()
+    a, b = SlowSwapper(), SlowSwapper()
+    pipeline = Pipeline(
+        inp,
+        LatestSlot(),
+        on_result,
+        detector=ready(FakeDetector()),
+        swapper=ready(a),
+        extra_swappers=[ready(b)],
+        settings=PipelineSettings(detect_faces=True, swap=True, source=make_source()),
+    )
+    pipeline.start()
+    try:
+        for seq in range(1, 31):
+            inp.put(CapturedFrame(seq, seq * 10_000_000, frame().image))
+            time.sleep(0.01)
+        assert wait_until(lambda: len(published) >= 5)
+    finally:
+        pipeline.stop()
+    with lock:
+        seqs = list(published)
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)  # strictly in capture order
+    assert a.generated > 0 and b.generated > 0  # both workers were used
+    assert a.generated + b.generated == len(seqs) + pipeline.stale_results
+
+
+def test_swap_disabled_publishes_captured_frame_unchanged() -> None:
+    pipeline = make_pipeline(ready(FakeDetector()), swapper=ready(FakeSwapper()))
+    f = frame()
+    result = pipeline.process(f)
+    assert result is not None and result.image is f.image
+
+
+def test_presenter_publishes_in_order_after_delay() -> None:
+    from faceswap.core.pipeline import Presenter
+
+    published: list[tuple[int, int]] = []
+    presenter = Presenter(lambda r: published.append((r.seq, time.perf_counter_ns())))
+    presenter.start()
+    try:
+        now = time.perf_counter_ns()
+        image = frame().image
+
+        def result(seq: int, latency_ms: float) -> ProcessedFrame:
+            t_capture = now + seq * 10_000_000
+            return ProcessedFrame(seq, t_capture, t_capture + int(latency_ms * 1e6), image)
+
+        # Out of order: frame 2 (fast worker) finishes before frame 1 (slow worker).
+        presenter.add(result(2, 20))
+        presenter.add(result(1, 60))
+        presenter.add(result(3, 20))
+        assert wait_until(lambda: len(published) == 3)
+    finally:
+        presenter.stop()
+    assert [seq for seq, _ in published] == [1, 2, 3]
+    delay_ns = presenter.delay_ns
+    assert delay_ns >= 60_000_000
+    for seq, t_pub in published:
+        assert t_pub >= now + seq * 10_000_000 + 0.9 * 20_000_000  # never before capture + delay
+
+
+class FakeLandmarker:
+    """106 points spread over the face box: outline covers the box, chin at the bottom."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def landmarks(self, image: Any, bbox: Any) -> Any:
+        self.calls += 1
+        x1, y1, x2, y2 = (float(v) for v in bbox)
+        pts = np.zeros((106, 2), np.float32)
+        t = np.linspace(np.pi, 0, 33)
+        pts[:33, 0] = (x1 + x2) / 2 + (x2 - x1) / 2 * np.cos(t)
+        pts[:33, 1] = (y1 + y2) / 2 + (y2 - y1) / 2 * np.sin(t)
+        pts[33:] = [(x1 + x2) / 2, y1 + (y2 - y1) * 0.3]
+        return pts
+
+
+def test_landmarks_mask_is_used_when_available() -> None:
+    landmarker = FakeLandmarker()
+    swapper = FakeSwapper()
+    pipeline = Pipeline(
+        LatestSlot(),
+        LatestSlot(),
+        detector=ready(FakeDetector()),
+        landmarker=ready(landmarker),
+        swapper=ready(swapper),
+        settings=PipelineSettings(detect_faces=True, swap=True, source=make_source()),
+    )
+    result = pipeline.process(frame())
+    assert result is not None and landmarker.calls == 1
+    assert "landmarks" in result.timings_ms and int(result.image.max()) == 255
+
+
+def test_oval_mask_skips_landmarks() -> None:
+    landmarker = FakeLandmarker()
+    pipeline = Pipeline(
+        LatestSlot(),
+        LatestSlot(),
+        detector=ready(FakeDetector()),
+        landmarker=ready(landmarker),
+        swapper=ready(FakeSwapper()),
+        settings=PipelineSettings(
+            detect_faces=True, swap=True, source=make_source(), mask_shape="oval"
+        ),
+    )
+    result = pipeline.process(frame())
+    assert result is not None and int(result.image.max()) == 255
+    assert landmarker.calls == 0 and "landmarks" not in result.timings_ms
+
+
+def test_removed_mask_shape_in_config_falls_back_to_outline() -> None:
+    config = AppConfig(mask_shape="square")  # saved by an older version
+    assert pipeline_settings(config, make_source()).mask_shape == "outline"
