@@ -39,7 +39,15 @@ from faceswap.core.model_catalog import (
 Installer = Callable[..., None]  # install_all-compatible
 
 
-def confirm_download(parent: QWidget | None, specs: Sequence[ModelSpec], reason: str) -> bool:
+def confirm_download(
+    parent: QWidget | None,
+    specs: Sequence[ModelSpec],
+    reason: str,
+    *,
+    title: str = "Download models?",
+    note: str = "",
+    action: str = "Download",
+) -> bool:
     """Show what would be downloaded (file, source, size, license); True if the user agrees."""
     rows = "".join(
         f"<li><b>{html.escape(s.filename)}</b> — {human_size(s.size)}<br>"
@@ -50,14 +58,14 @@ def confirm_download(parent: QWidget | None, specs: Sequence[ModelSpec], reason:
     total = human_size(sum(s.size for s in specs))
     box = QMessageBox(parent)
     box.setIcon(QMessageBox.Icon.Question)
-    box.setWindowTitle("Download models?")
+    box.setWindowTitle(title)
     box.setTextFormat(Qt.TextFormat.RichText)
-    box.setText(
-        f"{html.escape(reason)}<ul>{rows}</ul>Total: <b>{total}</b>. Files are verified "
-        "(SHA256) and saved to the models folder. Use only your own face or faces of people "
-        "who agreed; these models are for non-commercial use."
+    note = note or (
+        "Files are verified (SHA256) and saved to the models folder. Use only your own face or "
+        "faces of people who agreed; these models are for non-commercial use."
     )
-    download = box.addButton(f"Download {total}", QMessageBox.ButtonRole.AcceptRole)
+    box.setText(f"{html.escape(reason)}<ul>{rows}</ul>Total: <b>{total}</b>. {html.escape(note)}")
+    download = box.addButton(f"{action} {total}", QMessageBox.ButtonRole.AcceptRole)
     box.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
     box.setDefaultButton(download)
     box.exec()
@@ -205,12 +213,14 @@ def download_models(
     specs: Sequence[ModelSpec],
     models_dir: Path,
     installer: Installer = install_all,
+    *,
+    title: str = "Downloading models",
 ) -> bool:
     """Download with a modal progress dialog. True when everything was installed."""
     cancel = threading.Event()
     signals = _Signals()
     dialog = QProgressDialog("Connecting…", "Cancel", 0, 1000, parent)
-    dialog.setWindowTitle("Downloading models")
+    dialog.setWindowTitle(title)
     dialog.setWindowModality(Qt.WindowModality.WindowModal)
     dialog.setMinimumDuration(0)
     dialog.setAutoClose(False)

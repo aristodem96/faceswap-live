@@ -61,6 +61,11 @@ class AppConfig:
     # Recording (M9): "" = ~/Movies/FaceSwap Live; sound from the default microphone.
     recordings_dir: str = ""
     record_audio: bool = True
+    # Voice changer (M14, D50): semitones of pitch / timbre, virtual mic output ("" = BlackHole).
+    # Not started automatically: it opens the microphone.
+    voice_pitch: int = 0
+    voice_timbre: int = 0
+    voice_output: str = ""
     # Swap speed measured on this Mac (D45); re-measured when the chip or swap model changes.
     perf_chip: str = ""
     perf_model: str = ""

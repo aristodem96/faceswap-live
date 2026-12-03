@@ -51,6 +51,7 @@ from faceswap.core.detector import Detector
 from faceswap.core.enhancer import ENHANCERS, Enhancer, find_enhancer
 from faceswap.core.errors import CAMERA_PERMISSION_HINT, CameraError, FaceSwapError
 from faceswap.core.face_masks import Masker
+from faceswap.core.helper_apps import BLACKHOLE, OBS, OBS_FIRST_RUN, HelperApps
 from faceswap.core.landmarks import Landmarker
 from faceswap.core.model_catalog import MANIFEST, human_size, missing_required
 from faceswap.core.model_hub import PERFORMANCE_MODES, ModelHub, find_mode
@@ -68,16 +69,27 @@ from faceswap.core.source_gallery import HOTKEY_SLOTS, SourceGallery
 from faceswap.core.swap_models import find_swap_model, offered_swap_models, resolve_swap_model
 from faceswap.core.swapper import Swapper
 from faceswap.core.system_info import ANY_APPLE_SILICON, MacInfo, Requirement, mac_info
+from faceswap.core.voice import (
+    PITCH_RANGE,
+    TIMBRE_RANGE,
+    VoiceChanger,
+    VoiceError,
+    VoiceListener,
+    preview_voice,
+)
 from faceswap.output.recorder import (
+    AudioSource,
     MicrophoneSource,
     Recorder,
     RecordingError,
     RecordingStats,
+    VoiceSource,
     default_recordings_dir,
     new_recording_path,
 )
 from faceswap.output.virtual_cam import VirtualCamError, VirtualCamSink
 from faceswap.ui.bridge import CoreBridge
+from faceswap.ui.call_setup import CallSetupDialog
 from faceswap.ui.download_dialog import choose_downloads, confirm_download, download_models
 from faceswap.ui.hint_delegate import HintComboBox, set_item_hint
 from faceswap.ui.overlay import format_overlay
@@ -116,6 +128,9 @@ Tips
     enhancer are fine there.
   • Mask "Oval" is the safest; "Face outline" follows your jaw line.
   • "Keep my mouth" shows your real mouth: more natural speech and teeth.
+  • Voice: tick "Change voice" and pick "BlackHole 2ch" as the microphone in the call app.
+    Pitch = higher/lower voice, Timbre = the voice's "size" (move both for another person).
+    Help → Voice and Camera for Calls… explains the one-time setup (OBS, BlackHole).
 
 Use only your own face or faces of people who agreed. The swap model is for non-commercial use."""
 
@@ -216,8 +231,29 @@ class RecorderLike(Protocol):
     def stop(self) -> RecordingStats: ...
 
 
-def default_recorder_factory(path: Path, width: int, height: int, audio: bool) -> RecorderLike:
-    return Recorder(path, width, height, audio=MicrophoneSource() if audio else None)
+def default_recorder_factory(
+    path: Path, width: int, height: int, audio: AudioSource | None
+) -> RecorderLike:
+    return Recorder(path, width, height, audio=audio)
+
+
+class VoiceLike(Protocol):
+    """What the window needs from the voice changer (core.voice.VoiceChanger, or a fake)."""
+
+    sample_rate: int
+    semitones: float
+    timbre: float
+
+    @property
+    def is_running(self) -> bool: ...
+    def start(self) -> None: ...
+    def stop(self) -> None: ...
+    def add_listener(self, listener: VoiceListener) -> None: ...
+    def remove_listener(self, listener: VoiceListener) -> None: ...
+
+
+def default_voice_factory(output_name: str) -> VoiceLike:
+    return VoiceChanger(output_name)
 
 
 def format_duration(seconds: float) -> str:
@@ -242,7 +278,11 @@ class MainWindow(QMainWindow):
         swapper: LazyModel[Swapper] | None = None,
         embedder: LazyModel[Embedder] | None = None,
         vcam_factory: Callable[[int, int], FrameSink] = default_vcam_factory,
-        recorder_factory: Callable[[Path, int, int, bool], RecorderLike] = default_recorder_factory,
+        recorder_factory: Callable[
+            [Path, int, int, AudioSource | None], RecorderLike
+        ] = default_recorder_factory,
+        voice_factory: Callable[[str], VoiceLike] = default_voice_factory,
+        helpers: HelperApps | None = None,
         mac: MacInfo | None = None,
     ) -> None:
         super().__init__()
@@ -260,6 +300,9 @@ class MainWindow(QMainWindow):
         self._vcam: FrameSink | None = None  # open only while a session runs and it is enabled
         self._recorder_factory = recorder_factory
         self._recorder: RecorderLike | None = None
+        self._voice_factory = voice_factory
+        self._voice: VoiceLike | None = None  # running only while "Change voice" is ticked
+        self._helpers = helpers or HelperApps()  # BlackHole / OBS checks and installers (D51)
         self._last_result_status = ""
         self._record_timer = QTimer(self)
         self._record_timer.setInterval(500)
@@ -298,6 +341,7 @@ class MainWindow(QMainWindow):
         self.bridge.sources_done.connect(self._on_sources_done)
         self.bridge.model_failed.connect(self._on_model_failed)
         self.bridge.perf_measured.connect(self._on_perf_measured)
+        self.bridge.voice_test_done.connect(self._on_voice_test_done)
         self._model_errors_shown: set[str] = set()
 
         self.video = VideoWidget()
@@ -460,6 +504,30 @@ class MainWindow(QMainWindow):
         self.enhance_slider.valueChanged.connect(self._on_enhance_strength_changed)
         self._update_enhance_controls()
         self._update_requirement_hints()
+        self.voice_checkbox = QCheckBox("Change voice")
+        self.voice_checkbox.setToolTip(
+            "Send your changed voice to the virtual microphone 'BlackHole 2ch': pick it as the "
+            "microphone in the call app. Works without the camera. Adds ~45 ms of delay "
+            "(about the video's own delay, so lips stay in sync)."
+        )
+        self.voice_checkbox.toggled.connect(self._on_voice_toggled)
+        self.pitch_slider, self.pitch_value = self._make_slider(
+            PITCH_RANGE, config.voice_pitch, "Pitch in semitones: higher or lower voice"
+        )
+        self.pitch_slider.valueChanged.connect(self._on_voice_pitch_changed)
+        self.timbre_slider, self.timbre_value = self._make_slider(
+            TIMBRE_RANGE,
+            config.voice_timbre,
+            "Timbre in semitones: the voice's 'size' (formants). Up = smaller/brighter, "
+            "down = bigger/darker. Moving pitch and timbre together sounds like another person.",
+        )
+        self.timbre_slider.valueChanged.connect(self._on_voice_timbre_changed)
+        self.voice_test_button = QPushButton("Test")
+        self.voice_test_button.setToolTip(
+            "Record 3 seconds from the microphone, then play them changed on the speakers"
+        )
+        self.voice_test_button.clicked.connect(self.test_voice)
+        self._update_voice_labels()
 
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Camera:"))
@@ -513,11 +581,24 @@ class MainWindow(QMainWindow):
         mouth_row.addWidget(self.mouth_blur_slider)
         mouth_row.addWidget(self.mouth_blur_value)
 
+        voice_row = QHBoxLayout()
+        voice_row.addWidget(QLabel("Voice:"))
+        voice_row.addWidget(self.voice_checkbox)
+        voice_row.addWidget(QLabel("Pitch:"))
+        voice_row.addWidget(self.pitch_slider)
+        voice_row.addWidget(self.pitch_value)
+        voice_row.addWidget(QLabel("Timbre:"))
+        voice_row.addWidget(self.timbre_slider)
+        voice_row.addWidget(self.timbre_value)
+        voice_row.addWidget(self.voice_test_button)
+        voice_row.addStretch(1)
+
         root = QVBoxLayout()
         root.addLayout(controls)
         root.addLayout(gallery_row)
         root.addLayout(source_row)
         root.addLayout(mouth_row)
+        root.addLayout(voice_row)
         root.addWidget(self.accent_line)
         root.addWidget(self.video, stretch=1)
         central = QWidget()
@@ -1007,6 +1088,11 @@ class MainWindow(QMainWindow):
         self.bridge.notify_result(result)
 
     def _on_vcam_toggled(self, checked: bool) -> None:
+        if checked and not self.ensure_obs():
+            self.vcam_checkbox.blockSignals(True)
+            self.vcam_checkbox.setChecked(False)
+            self.vcam_checkbox.blockSignals(False)
+            checked = False
         self.config.virtual_camera = checked
         if not self.is_running:
             return
@@ -1037,6 +1123,150 @@ class MainWindow(QMainWindow):
         if sink is not None:
             sink.stop()
 
+    # ------------------------------------------------------------------ voice (M14)
+
+    def _on_voice_toggled(self, checked: bool) -> None:
+        if not checked:
+            self._stop_voice()
+            self.statusBar().showMessage("Voice changer off", 3000)
+            return
+        if not self.ensure_blackhole():
+            self.voice_checkbox.blockSignals(True)
+            self.voice_checkbox.setChecked(False)
+            self.voice_checkbox.blockSignals(False)
+            return
+        voice = self._voice_factory(self.config.voice_output)
+        voice.semitones, voice.timbre = self.config.voice_pitch, self.config.voice_timbre
+        try:
+            try:
+                voice.start()
+            except VoiceError:
+                # Installed while the app was running: PortAudio still has the old device list.
+                if self._recorder is not None or not self._helpers.refresh_audio():
+                    raise
+                voice.start()
+        except VoiceError as exc:
+            self.voice_checkbox.blockSignals(True)
+            self.voice_checkbox.setChecked(False)
+            self.voice_checkbox.blockSignals(False)
+            QMessageBox.warning(self, "Voice", str(exc))
+            return
+        self._voice = voice
+        self.statusBar().showMessage(
+            "Voice changer on: pick 'BlackHole 2ch' as the microphone in the call app", 6000
+        )
+
+    def ensure_blackhole(self) -> bool:
+        """True if BlackHole is installed; else offer to install it (file, source, size)."""
+        helpers = self._helpers
+        if helpers.blackhole_installed():
+            return True
+        if not confirm_download(
+            self,
+            [BLACKHOLE],
+            "Changing your voice in calls needs the free virtual microphone BlackHole 2ch. "
+            "Download and install it?",
+            title="Install BlackHole?",
+            note="The file is verified (SHA256). macOS asks for your password to install it.",
+            action="Install",
+        ):
+            return False
+        if not download_models(
+            self,
+            [BLACKHOLE],
+            self.models.models_dir,
+            helpers.installer,
+            title="Installing BlackHole",
+        ):
+            return False
+        if self._recorder is not None or not helpers.refresh_audio():
+            QMessageBox.information(
+                self,
+                "BlackHole",
+                "BlackHole is installed, but macOS does not list it yet. Restart the Mac, "
+                'then tick "Change voice" again.',
+            )
+            return False
+        self.statusBar().showMessage("BlackHole 2ch installed", 5000)
+        return True
+
+    def ensure_obs(self) -> bool:
+        """True if OBS is installed; else offer to install it, then explain the one-time
+        virtual camera setup (only the user can allow its system extension)."""
+        helpers = self._helpers
+        if helpers.obs_installed():
+            return True
+        if not confirm_download(
+            self,
+            [OBS],
+            "The virtual camera for calls comes with the free OBS Studio. Download and install "
+            "it into Applications?",
+            title="Install OBS Studio?",
+            note="The file is verified (SHA256).",
+            action="Install",
+        ):
+            return False
+        if not download_models(
+            self, [OBS], self.models.models_dir, helpers.installer, title="Installing OBS Studio"
+        ):
+            return False
+        helpers.open_obs()
+        QMessageBox.information(self, "OBS Studio", OBS_FIRST_RUN)
+        return False  # usable only after the user starts its virtual camera once
+
+    def _stop_voice(self) -> None:
+        voice, self._voice = self._voice, None
+        if voice is not None:
+            voice.stop()
+
+    def _on_voice_pitch_changed(self, value: int) -> None:
+        self.config.voice_pitch = value
+        if self._voice is not None:
+            self._voice.semitones = value
+        self._update_voice_labels()
+
+    def _on_voice_timbre_changed(self, value: int) -> None:
+        self.config.voice_timbre = value
+        if self._voice is not None:
+            self._voice.timbre = value
+        self._update_voice_labels()
+
+    def _update_voice_labels(self) -> None:
+        self.pitch_value.setText(f"{self.pitch_slider.value():+d}")
+        self.timbre_value.setText(f"{self.timbre_slider.value():+d}")
+
+    def test_voice(self) -> None:
+        """Record 3 s, play them changed on the speakers (background thread)."""
+        self.voice_test_button.setEnabled(False)
+        self.voice_test_button.setText("Speak…")
+        pitch, timbre = self.config.voice_pitch, self.config.voice_timbre
+        bridge = self.bridge
+
+        def run() -> None:
+            try:
+                preview_voice(pitch, timbre)
+            except VoiceError as exc:
+                bridge.voice_test_done.emit(str(exc))
+                return
+            bridge.voice_test_done.emit("")
+
+        threading.Thread(target=run, name="voice-test", daemon=True).start()
+
+    def _on_voice_test_done(self, error: str) -> None:
+        self.voice_test_button.setEnabled(True)
+        self.voice_test_button.setText("Test")
+        if error:
+            QMessageBox.warning(self, "Voice", error)
+
+    def _recording_audio(self) -> AudioSource | None:
+        """Sound for a new recording: the changed voice while it runs, else the microphone."""
+        if not self.config.record_audio:
+            return None
+        voice = self._voice
+        if voice is not None and voice.is_running:
+            return VoiceSource(voice)
+        return MicrophoneSource()
+
     # ------------------------------------------------------------------ recording
 
     def recordings_dir(self) -> Path:
@@ -1058,7 +1288,7 @@ class MainWindow(QMainWindow):
         else:
             width, height = self.config.capture_width, self.config.capture_height
         path = new_recording_path(self.recordings_dir())
-        recorder = self._recorder_factory(path, width, height, self.config.record_audio)
+        recorder = self._recorder_factory(path, width, height, self._recording_audio())
         try:
             recorder.start()
         except (RecordingError, OSError) as exc:
@@ -1260,6 +1490,18 @@ class MainWindow(QMainWindow):
         if self.record_button.isEnabled():
             self.toggle_recording()
 
+    def show_call_setup(self) -> CallSetupDialog:
+        dialog = CallSetupDialog(
+            self,
+            blackhole_installed=self._helpers.blackhole_installed,
+            obs_installed=self._helpers.obs_installed,
+            install_blackhole=self.ensure_blackhole,
+            install_obs=self.ensure_obs,
+        )
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.open()
+        return dialog
+
     def show_help(self) -> None:
         QMessageBox.information(
             self, "Shortcuts and tips", f"{HELP_TEXT}\nThis Mac: {self.mac.summary}"
@@ -1417,6 +1659,7 @@ class MainWindow(QMainWindow):
     def _build_help_menu(self) -> None:
         menu = self.menuBar().addMenu("Help")
         menu.addAction("Keyboard Shortcuts and Tips", self.show_help)
+        menu.addAction("Voice and Camera for Calls…", self.show_call_setup)
         menu.addSeparator()
         menu.addAction("Download Models…", self.download_models_dialog)
         menu.addAction("Show Models Folder", self.open_models_dir)
@@ -1583,4 +1826,5 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.stop_session()
+        self._stop_voice()
         super().closeEvent(event)

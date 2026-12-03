@@ -121,6 +121,40 @@ class MicrophoneSource:
                 logger.exception("Closing the microphone failed")
 
 
+class VoiceTap(Protocol):
+    """A running voice changer (core.voice.VoiceChanger) whose processed blocks can be heard."""
+
+    sample_rate: int
+
+    @property
+    def is_running(self) -> bool: ...
+    def add_listener(self, listener: AudioCallback) -> None: ...
+    def remove_listener(self, listener: AudioCallback) -> None: ...
+
+
+class VoiceSource:
+    """The changed voice of a running VoiceChanger (M14) as the recording's sound. Its blocks
+    carry the microphone time, so the vocoder delay does not shift the sound in the file."""
+
+    channels = 1
+
+    def __init__(self, changer: VoiceTap) -> None:
+        self._changer = changer
+        self.sample_rate = changer.sample_rate
+        self._callback: AudioCallback | None = None
+
+    def start(self, callback: AudioCallback) -> None:
+        if not self._changer.is_running:
+            raise RecordingError("The voice changer is not running.")
+        self._callback = callback
+        self._changer.add_listener(callback)
+
+    def stop(self) -> None:
+        callback, self._callback = self._callback, None
+        if callback is not None:
+            self._changer.remove_listener(callback)
+
+
 @dataclass(frozen=True, slots=True)
 class RecordingStats:
     path: Path

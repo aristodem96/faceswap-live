@@ -561,3 +561,50 @@ detector or a swap model. Used on the first start and from Help → Download Mod
 missing model in a menu still asks for that one file. Logic (`download_choices`,
 `selection_problem`) lives in core.model_catalog and is unit-tested. The CLI
 (`scripts/download_models.py`) now fetches only the ★ models by default; `all` for everything.
+
+### D50. Voice changer: own phase vocoder → BlackHole virtual microphone (2026-12-03)
+User: change the voice in video calls; first pitch (this milestone), later a specific person's
+voice (RVC, a separate milestone after a measured spike). The user approved the stack additions
+and installed BlackHole 2ch 0.7.1 (Homebrew cask, existential.audio, GPL-3.0 driver).
+- **Routing**: default microphone → `core.voice.VoiceChanger` (one duplex PortAudio stream,
+  10.7 ms blocks) → "BlackHole 2ch" output; call apps pick BlackHole as their microphone, as they
+  pick OBS Virtual Camera for the picture. Missing BlackHole → a clear error with the install
+  command; BlackHole as the *system* input is refused (it would loop). Not started automatically
+  (it opens the microphone); pitch / timbre / output are saved.
+- **Effect**: own streaming phase vocoder in numpy (Bernsee-style, 2048-sample frame, 4x
+  overlap) with a cepstral spectral envelope (lifter 1.5 ms): **pitch** moves the harmonics,
+  **timbre** moves the envelope (formants) separately. Pitch alone keeps the formants (no
+  chipmunk); both together sound like another person. 0/0 = plain microphone, no delay. Cost ~1%
+  of a core; added latency one frame = 43 ms.
+- Rejected: `pedalboard.PitchShift` (Rubber Band; GPL-3.0): measured ~1.1 s of streaming latency
+  at 512-sample blocks (it buffers internally), and no formant control. Removed again.
+- PortAudio duplex between two devices adds a sync buffer: input latency 232 ms with "low",
+  104 ms with an explicit 10 ms request (MacBook microphone, measured) → explicit 10 ms.
+- **Recording**: while the voice changer runs, a new recording takes its processed blocks
+  (`output.recorder.VoiceSource`) stamped with the microphone time minus the vocoder delay, so
+  lips stay in sync in the file; otherwise the plain microphone as before.
+- **Test** button: records 3 s, plays them changed on the default output (speakers). No live
+  monitoring: it would feed back through the speakers.
+- Help → **Voice and Camera for Calls…**: one-time setup of OBS (camera) and BlackHole (voice).
+
+### D51. Offer to install BlackHole and OBS from the app, after consent (2026-12-03)
+User: when BlackHole or OBS is missing, ask and install them after the user agrees.
+`core.helper_apps`: SHA256-pinned downloads (values of the Homebrew casks; BlackHole's checked on
+the real .pkg): BlackHole 2ch 0.7.1 (.pkg, 103 KB, existential.audio, GPL-3.0) and OBS Studio
+33.0.3 (.dmg, 210 MB, cdn-fastly.obsproject.com, GPL-2.0). The same consent dialog as for models
+(file, source, size, license; button "Install N MB") and the same progress dialog run them.
+- **BlackHole**: `installer -pkg` as root through `osascript … with administrator privileges`
+  (macOS's own password dialog; the app never sees the password; cancel = -128 → cancelled), in
+  the same script coreaudiod is restarted (`launchctl kickstart -k`, fallback `killall`), then
+  PortAudio is re-initialized (`sd._terminate/_initialize`, private but the only way to rescan)
+  until BlackHole is listed (≤ 6 s), else "restart the Mac". Never while a recording stream is
+  open. A failed voice start also rescans once (BlackHole installed while the app ran).
+- **OBS**: `hdiutil attach -nobrowse -readonly` → `ditto OBS.app /Applications` (admin prompt
+  only if the folder is not writable) → always detach. Its virtual camera is a system extension
+  only the user can approve, so the app opens OBS and shows the three clicks; the "Virtual
+  camera" box stays off until then.
+- Offered when ticking "Change voice" / "Virtual camera" with the app missing, and from
+  Help → Voice and Camera for Calls… (now a dialog: ✓/✗ per app + Install buttons + the steps).
+- Checked on this Mac: both detected, rescan finds BlackHole, voice → BlackHole runs without
+  dropouts (latency in 104 ms + vocoder 43 ms + out 21 ms). The admin-prompt install itself was
+  not re-run (BlackHole was already installed via Homebrew); unit tests fake the commands.

@@ -81,6 +81,6 @@ app = BUNDLE(
         "LSApplicationCategoryType": "public.app-category.video",
         "NSHighResolutionCapable": True,
         "NSCameraUsageDescription": "FaceSwap Live replaces your face in the camera picture.",
-        "NSMicrophoneUsageDescription": "FaceSwap Live records your voice together with the video.",
+        "NSMicrophoneUsageDescription": "FaceSwap Live records your voice with the video and can change it for calls.",
     },
 )

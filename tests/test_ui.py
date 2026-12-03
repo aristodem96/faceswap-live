@@ -54,6 +54,19 @@ def process_until(app: QApplication, predicate: Callable[[], bool], timeout_s: f
     return predicate()
 
 
+def fake_helpers(blackhole: bool = True, obs: bool = True, **kw: Any) -> Any:
+    """Helper apps (BlackHole, OBS) as installed, never touching the real system."""
+    from faceswap.core.helper_apps import HelperApps
+
+    return HelperApps(
+        blackhole_installed=kw.pop("blackhole_installed", lambda: blackhole),
+        obs_installed=kw.pop("obs_installed", lambda: obs),
+        installer=kw.pop("installer", lambda *a, **k: None),
+        refresh_audio=kw.pop("refresh_audio", lambda: True),
+        open_obs=kw.pop("open_obs", lambda: None),
+    )
+
+
 def make_window(
     cam: FakeCamera,
     devices: list[CameraDevice] | None = None,
@@ -65,6 +78,8 @@ def make_window(
     config: AppConfig | None = None,
     vcam_factory: Callable[[int, int], Any] | None = None,
     recorder_factory: Callable[..., Any] | None = None,
+    voice_factory: Callable[[str], Any] | None = None,
+    helpers: Any = None,
     mac: Any = None,
 ) -> MainWindow:
     def request() -> CameraAccess:
@@ -89,6 +104,8 @@ def make_window(
         embedder=LazyModel("emb", FakeEmbedder),
         **({"vcam_factory": vcam_factory} if vcam_factory is not None else {}),
         **({"recorder_factory": recorder_factory} if recorder_factory is not None else {}),
+        **({"voice_factory": voice_factory} if voice_factory is not None else {}),
+        helpers=helpers or fake_helpers(),
         mac=mac,
     )
 
@@ -910,3 +927,180 @@ def test_help_download_refreshes_menus(
     monkeypatch.setattr(mw, "choose_downloads", lambda *_a: None)  # "Not now"
     window.download_models_dialog()
     window.close()
+
+
+class FakeVoice:
+    sample_rate = 48_000
+
+    def __init__(self, output: str, fail: bool = False) -> None:
+        self.output, self.fail = output, fail
+        self.semitones = self.timbre = 0.0
+        self.running = False
+        self.listeners: list[Any] = []
+
+    @property
+    def is_running(self) -> bool:
+        return self.running
+
+    def start(self) -> None:
+        from faceswap.core.voice import VoiceError
+
+        if self.fail:
+            raise VoiceError("No virtual microphone found. Install BlackHole 2ch")
+        self.running = True
+
+    def stop(self) -> None:
+        self.running = False
+
+    def add_listener(self, listener: Any) -> None:
+        self.listeners.append(listener)
+
+    def remove_listener(self, listener: Any) -> None:
+        self.listeners.remove(listener)
+
+
+def test_voice_changer_follows_checkbox_and_sliders(qapp: QApplication) -> None:
+    voices: list[FakeVoice] = []
+
+    def factory(output: str) -> FakeVoice:
+        voices.append(FakeVoice(output))
+        return voices[-1]
+
+    config = AppConfig(voice_pitch=-4, voice_timbre=2)
+    window = make_window(FakeCamera(fps=100), config=config, voice_factory=factory)
+    assert window.pitch_value.text() == "-4" and window.timbre_value.text() == "+2"
+    window.voice_checkbox.setChecked(True)  # works without the camera
+    voice = voices[0]
+    assert voice.running and (voice.semitones, voice.timbre) == (-4, 2)
+    window.pitch_slider.setValue(5)
+    window.timbre_slider.setValue(-3)
+    assert (voice.semitones, voice.timbre) == (5, -3)
+    assert (window.config.voice_pitch, window.config.voice_timbre) == (5, -3)
+    window.voice_checkbox.setChecked(False)
+    assert not voice.running
+    window.voice_checkbox.setChecked(True)
+    window.close()  # closing the window stops the voice
+    assert not voices[1].running
+
+
+def test_voice_changer_error_unticks_and_explains(qapp: QApplication, monkeypatch: Any) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    window = make_window(FakeCamera(fps=100), voice_factory=lambda o: FakeVoice(o, fail=True))
+    window.voice_checkbox.setChecked(True)
+    assert not window.voice_checkbox.isChecked() and window._voice is None
+    assert shown and "BlackHole" in shown[0]
+    window.close()
+
+
+def test_recording_takes_the_changed_voice_while_it_runs(qapp: QApplication, tmp_path: Any) -> None:
+    from faceswap.output.recorder import MicrophoneSource, VoiceSource
+
+    recorders: list[FakeRecorder] = []
+
+    def factory(path: Any, w: int, h: int, audio: Any) -> FakeRecorder:
+        recorders.append(FakeRecorder(path, w, h, audio))
+        return recorders[-1]
+
+    config = AppConfig(recordings_dir=str(tmp_path))
+    window = make_window(
+        FakeCamera(fps=100), config=config, recorder_factory=factory, voice_factory=FakeVoice
+    )
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.start_session()
+    window.toggle_recording()
+    assert isinstance(recorders[0].audio, MicrophoneSource)
+    window.toggle_recording()
+    window.voice_checkbox.setChecked(True)
+    window.toggle_recording()
+    assert isinstance(recorders[1].audio, VoiceSource)
+    window.stop_session()
+    window.close()
+
+
+def test_help_menu_explains_call_setup(qapp: QApplication) -> None:
+    from faceswap.ui.call_setup import CALL_SETUP_TEXT
+
+    window = make_window(FakeCamera(fps=100))
+    help_menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "Help")
+    assert any("Calls" in a.text() for a in help_menu.actions())
+    assert "OBS" in CALL_SETUP_TEXT and "BlackHole" in CALL_SETUP_TEXT
+    window.close()
+
+
+def test_voice_offers_blackhole_install_when_missing(qapp: QApplication, monkeypatch: Any) -> None:
+    from faceswap.ui import main_window
+
+    state = {"installed": False}
+    installs: list[list[str]] = []
+    asked: list[str] = []
+
+    def installer(specs: Any, _dir: Any, progress: Any, cancel: Any) -> None:
+        installs.append([s.name for s in specs])
+        state["installed"] = True
+
+    def confirm(parent: Any, specs: Any, reason: str, **kw: Any) -> bool:
+        asked.append(specs[0].name)
+        return answer[0]
+
+    monkeypatch.setattr(main_window, "confirm_download", confirm)
+    monkeypatch.setattr(
+        main_window,
+        "download_models",
+        lambda p, specs, d, inst, **kw: inst(specs, d, None, None) or True,
+    )
+    helpers = fake_helpers(blackhole_installed=lambda: state["installed"], installer=installer)
+    window = make_window(FakeCamera(fps=100), voice_factory=FakeVoice, helpers=helpers)
+
+    answer = [False]  # "Not now": nothing installed, the box unticks
+    window.voice_checkbox.setChecked(True)
+    assert asked == ["blackhole_2ch"] and not installs and not window.voice_checkbox.isChecked()
+
+    answer = [True]
+    window.voice_checkbox.setChecked(True)
+    assert installs == [["blackhole_2ch"]]
+    assert window.voice_checkbox.isChecked() and window._voice is not None
+    window.close()
+
+
+def test_vcam_offers_obs_install_then_explains_setup(qapp: QApplication, monkeypatch: Any) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    from faceswap.ui import main_window
+
+    infos: list[str] = []
+    opened: list[int] = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: infos.append(a[2]))
+    monkeypatch.setattr(main_window, "confirm_download", lambda *a, **k: True)
+    monkeypatch.setattr(main_window, "download_models", lambda *a, **k: True)
+    helpers = fake_helpers(obs=False, open_obs=lambda: opened.append(1))
+    window = make_window(FakeCamera(fps=100), helpers=helpers)
+    window.vcam_checkbox.setChecked(True)
+    assert opened == [1] and "Start Virtual Camera" in infos[0]
+    assert not window.vcam_checkbox.isChecked() and not window.config.virtual_camera
+    window.close()
+
+
+def test_call_setup_dialog_shows_status_and_installs(qapp: QApplication) -> None:
+    from faceswap.ui.call_setup import INSTALLED, MISSING, CallSetupDialog
+
+    state = {"blackhole": False}
+
+    def install() -> bool:
+        state["blackhole"] = True
+        return True
+
+    dialog = CallSetupDialog(
+        None,
+        blackhole_installed=lambda: state["blackhole"],
+        obs_installed=lambda: True,
+        install_blackhole=install,
+        install_obs=lambda: False,
+    )
+    assert [label.text() for label in dialog.status_labels] == [MISSING, INSTALLED]
+    assert not dialog.install_buttons[0].isHidden() and dialog.install_buttons[1].isHidden()
+    dialog.install_buttons[0].click()
+    assert dialog.status_labels[0].text() == INSTALLED and dialog.install_buttons[0].isHidden()
+    dialog.close()

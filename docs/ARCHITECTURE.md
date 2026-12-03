@@ -51,6 +51,8 @@ Inside processing (M4, D23–D25):
   via a latest-frame slot. The virtual camera thread sends at a fixed 30 fps, re-sending the newest
   frame (D38); the recorder places frames by capture time and keeps a bounded queue (frames dropped and counted
   if exceeded); microphone blocks come from a PortAudio thread (D40).
+- **Voice thread** (PortAudio callback, D50): mic block → `PitchShifter` → BlackHole, and the
+  same block to the recorder's queue while recording. Independent of the camera pipeline.
 - All threads are started/stopped by a single `Pipeline`/`App` controller; stop = set event → join
   with timeout → release devices.
 
@@ -112,6 +114,12 @@ Inside processing (M4, D23–D25):
   (BiSeNet, Neural Engine only) (D48).
 - `core/color_match.py` — `match_color()`: LAB mean/std transfer, swapped crop → camera crop (D48).
 - `core/model_hub.py` — `PERFORMANCE_MODES`, `ModelHub` (creates + caches LazyModels per choice).
+- `core/voice.py` — `PitchShifter` (streaming phase vocoder: pitch + timbre, numpy),
+  `VoiceChanger` (mic → shifter → BlackHole, duplex PortAudio stream, listeners for the
+  recorder), `preview_voice()` for the Test button (D50).
+- `core/helper_apps.py` — BlackHole / OBS: installed checks, SHA256-pinned downloads,
+  `.pkg` install behind the macOS admin prompt, OBS `.dmg` copy, PortAudio rescan (D51);
+  `ui/call_setup.py` — Help → Voice and Camera for Calls… (status + Install buttons).
 - `core/mouth_mask.py` — mouth mask geometry from the 106 landmarks (`OUTER_LIPS`), `cut_out`
   (pure numpy/OpenCV, unit-tested).
 - `core/enhancer.py` — `Enhancer` adapter, `OnnxFaceEnhancer` (GPEN-BFR-256, GFPGAN 1.4; FFHQ

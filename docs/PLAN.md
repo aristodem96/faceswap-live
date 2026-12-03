@@ -118,6 +118,15 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Download chooser: tick models, advice per model, ★ recommended set (D49)
 - [x] Visual check by the user (live camera)
 
+## M14 — Voice changer
+- [x] Pitch + timbre shift (own phase vocoder, 43 ms) → BlackHole virtual microphone (D50)
+- [x] Voice row: Change voice, Pitch, Timbre, Test (3 s record → play changed)
+- [x] Recording takes the changed voice while it runs, in sync
+- [x] Help → Voice and Camera for Calls… (OBS + BlackHole setup)
+- [x] Offer to install BlackHole / OBS when missing, after consent (SHA256, admin prompt) (D51)
+- [ ] Check by the user: Test button, then a real call with BlackHole as the microphone
+- [ ] Next milestone: a specific person's voice (RVC spike: latency and FPS cost on the M3 Pro)
+
 ## Known issues
 - `opencv-python` (full) is used, not headless: insightface 2.1 depends on it (D9).
 - Environment baseline (2026-12-03): Python 3.11.8, numpy 2.4.6, opencv 5.1.0, onnxruntime 1.32.0,

@@ -113,6 +113,9 @@ The app uses a dark theme by default; **View → Appearance** switches to Light 
 Settings are saved automatically (`~/Library/Application Support/FaceSwapLive/config.json`).
 
 ### Virtual camera (calls)
+If OBS Studio is missing, the app offers to download and install it (210 MB) when you tick
+**Virtual camera**, then opens it for step 1.
+
 1. Install OBS Studio, open it once and click **Start Virtual Camera**. Allow the extension in
    **System Settings → General → Login Items & Extensions → Camera Extensions**, **restart the
    Mac**, then click **Stop Virtual Camera** and quit OBS (it does not need to run).
@@ -123,11 +126,24 @@ Settings are saved automatically (`~/Library/Application Support/FaceSwapLive/co
 
 The virtual camera always sends 30 fps (the newest frame is repeated) without the overlay.
 
+### Voice changer (calls)
+1. The free virtual microphone **BlackHole 2ch** is needed. If it is missing, the app offers
+   to install it when you tick **Change voice** (or Help → Voice and Camera for Calls…); macOS
+   asks for your password. Manual way: `brew install --cask blackhole-2ch`, then restart the Mac.
+2. In FaceSwap Live move **Pitch** (higher/lower voice) and **Timbre** (the voice's "size";
+   move both to sound like another person). **Test** records 3 seconds and plays them changed.
+3. Tick **Change voice** (works without the camera). In the call app choose the microphone
+   **BlackHole 2ch**; keep your real microphone as the system input.
+
+Adds ~45 ms to the voice (about the video's own delay). Help → **Voice and Camera for Calls…**
+shows these steps in the app. Use only your own voice or that of people who agreed.
+
 ### Recording
 **● Record** (or key **R**) records the output with sound from the default microphone into
 `~/Movies/FaceSwap Live/faceswap_<date>_<time>.mp4`; **Recordings** shows the folder, opens it in
 Finder or changes it. Picture and sound are placed by capture time, so lips are in sync in the
-file in any mode. Video is H.264 (software encoder), audio AAC.
+file in any mode. Video is H.264 (software encoder), audio AAC. While **Change voice** is on,
+the changed voice is recorded.
 
 ## Troubleshooting
 | Problem | Fix |
