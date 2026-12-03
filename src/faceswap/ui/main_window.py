@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSlider,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -49,6 +50,8 @@ from faceswap.utils.fps import FpsMeter
 
 logger = logging.getLogger(__name__)
 
+MOUTH_SIZE_RANGE = (100, 250)  # % of the lip contour (core.mouth_mask.SIZE_RANGE)
+MOUTH_BLUR_RANGE = (0, 50)  # % of the mouth width (core.mouth_mask.FEATHER_RANGE)
 MASK_CHOICES = (
     ("outline", "Face outline", "Follows your jaw line: ears, hair and neck stay yours (default)"),
     ("oval", "Oval", "Fixed oval from brows to chin"),
@@ -193,6 +196,22 @@ class MainWindow(QMainWindow):
         self.mask_combo.setCurrentIndex(max(self.mask_combo.findData(config.mask_shape), 0))
         config.mask_shape = self.mask_combo.currentData()  # a removed shape → the shown default
         self.mask_combo.currentIndexChanged.connect(self._on_mask_selected)
+        self.mouth_checkbox = QCheckBox("Keep my mouth")
+        self.mouth_checkbox.setToolTip(
+            "Show your real mouth (lips, teeth, tongue) over the swapped face: "
+            "more natural while talking"
+        )
+        self.mouth_checkbox.setChecked(config.mouth_mask)
+        self.mouth_checkbox.toggled.connect(self._on_mouth_toggled)
+        self.mouth_size_slider, self.mouth_size_value = self._make_slider(
+            MOUTH_SIZE_RANGE, config.mouth_mask_size, "Mouth area, % of the lips (100 = lips only)"
+        )
+        self.mouth_size_slider.valueChanged.connect(self._on_mouth_size_changed)
+        self.mouth_blur_slider, self.mouth_blur_value = self._make_slider(
+            MOUTH_BLUR_RANGE, config.mouth_mask_blur, "Soft edge, % of the mouth width"
+        )
+        self.mouth_blur_slider.valueChanged.connect(self._on_mouth_blur_changed)
+        self._update_mouth_controls()
 
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Camera:"))
@@ -216,9 +235,20 @@ class MainWindow(QMainWindow):
         source_row.addWidget(self.mask_combo)
         source_row.addWidget(self.swap_checkbox)
 
+        mouth_row = QHBoxLayout()
+        mouth_row.addStretch(1)
+        mouth_row.addWidget(self.mouth_checkbox)
+        mouth_row.addWidget(QLabel("Size:"))
+        mouth_row.addWidget(self.mouth_size_slider)
+        mouth_row.addWidget(self.mouth_size_value)
+        mouth_row.addWidget(QLabel("Edge:"))
+        mouth_row.addWidget(self.mouth_blur_slider)
+        mouth_row.addWidget(self.mouth_blur_value)
+
         root = QVBoxLayout()
         root.addLayout(controls)
         root.addLayout(source_row)
+        root.addLayout(mouth_row)
         root.addWidget(self.video, stretch=1)
         central = QWidget()
         central.setLayout(root)
@@ -278,6 +308,41 @@ class MainWindow(QMainWindow):
             self.config.mask_shape = data
             if self._session is not None:
                 self._session.update_settings(self._pipeline_settings())
+
+    @staticmethod
+    def _make_slider(value_range: tuple[int, int], value: int, tip: str) -> tuple[QSlider, QLabel]:
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(*value_range)
+        slider.setValue(value)  # clamped to the range by Qt
+        slider.setFixedWidth(140)
+        slider.setToolTip(tip)
+        label = QLabel(f"{slider.value()}%")
+        label.setMinimumWidth(40)
+        return slider, label
+
+    def _update_mouth_controls(self) -> None:
+        enabled = self.mouth_checkbox.isChecked()
+        for widget in (self.mouth_size_slider, self.mouth_blur_slider):
+            widget.setEnabled(enabled)
+        self.mouth_size_value.setText(f"{self.mouth_size_slider.value()}%")
+        self.mouth_blur_value.setText(f"{self.mouth_blur_slider.value()}%")
+
+    def _on_mouth_toggled(self, checked: bool) -> None:
+        self.config.mouth_mask = checked
+        self._mouth_settings_changed()
+
+    def _on_mouth_size_changed(self, value: int) -> None:
+        self.config.mouth_mask_size = value
+        self._mouth_settings_changed()
+
+    def _on_mouth_blur_changed(self, value: int) -> None:
+        self.config.mouth_mask_blur = value
+        self._mouth_settings_changed()
+
+    def _mouth_settings_changed(self) -> None:
+        self._update_mouth_controls()
+        if self._session is not None:
+            self._session.update_settings(self._pipeline_settings())
 
     def _on_models_changed(self) -> None:
         self._preload_models()

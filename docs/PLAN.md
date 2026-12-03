@@ -64,9 +64,10 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
   visual check on the camera (2026-12-03).
 
 ## M5 — Mouth mask
-- [ ] Mouth region from 106-point landmarks (only computed when enabled)
-- [ ] Blend original mouth over swapped face; size + edge blur settings
-- [ ] Sliders in UI; tests for mask geometry
+- [x] Mouth region from 106-point landmarks (only computed when enabled) (D29)
+- [x] Blend original mouth over swapped face; size + edge blur settings
+- [x] Sliders in UI; tests for mask geometry
+- [x] Visual check on the camera while talking (2026-12-03)
 
 ## M6 — Multiple sources
 - [ ] Source gallery (thumbnails), add/remove, click to select

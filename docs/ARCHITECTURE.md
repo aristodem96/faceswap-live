@@ -65,7 +65,7 @@ Inside processing (M4, D23–D25):
 | Swap model I/O | ONNX tensors | target `float32 (1,3,128,128)` RGB [0,1]; source latent `float32 (1,512)` |
 | Paste-back | ROI of full frame | BGR uint8; mask warped from 128×128 crop space into the ROI only |
 | Swap output | copy of the frame | the captured frame is never modified (Original view in M6) |
-| Mouth mask | ROI | original-frame mouth region blended with feathered mask |
+| Mouth mask | crop space | outer-lip contour (scaled, feathered) cut out of the face blend mask: alpha = face × (1 − mouth), no extra paste (D29) |
 | Enhancer | face crop | e.g. `(512,512,3)` RGB float, back to BGR ROI |
 | Result | `ProcessedFrame(seq, image, faces, timings, t_capture_ns)` | BGR `uint8 (720,1280,3)` |
 | UI | `QImage` | `Format_BGR888` (zero-copy, no cvtColor) |
@@ -90,7 +90,7 @@ Inside processing (M4, D23–D25):
   `LazyModel[T]` (loads once in a background thread; `get()` never blocks).
 - `core/detector.py` — `FaceDetector` (insightface FaceAnalysis, detection only, det_size 320,
   CoreML MLProgram on the Neural Engine), `DetectedFace(bbox, kps, score)` in frame pixels,
-  `lazy_face_detector()`. Landmark module only when mouth mask needs it (M5).
+  `lazy_face_detector()`. Landmarks run only when the outline mask or the mouth mask needs them.
 - `core/face_finder.py` — `FaceFinder`: where to detect (ROI per tracked face, periodic full scan).
 - `core/tracker.py` — `FaceTracker` (IoU matching → stable `track_id`, coasting for 2 missed frames),
   `OneEuroFilter` (shared alpha per face, speed in face widths/s), `TrackedFace`.
@@ -104,7 +104,8 @@ Inside processing (M4, D23–D25):
 - `core/job_pool.py` — `LatestJobPool` (N worker threads, newest job wins).
 - `core/swap_models.py` — registry of selectable swap models (`SWAP_MODELS`, files present only).
 - `core/model_hub.py` — `PERFORMANCE_MODES`, `ModelHub` (creates + caches LazyModels per choice).
-- `core/mouth_mask.py` — mask geometry + blending (pure numpy/OpenCV, unit-tested).
+- `core/mouth_mask.py` — mouth mask geometry from the 106 landmarks (`OUTER_LIPS`), `cut_out`
+  (pure numpy/OpenCV, unit-tested).
 - `core/enhancer.py` — optional GFPGAN/CodeFormer ONNX.
 - `core/pipeline.py` — `Pipeline` (processing thread, SwapJob, publish in order), `Presenter`.
 - `output/virtual_cam.py`, `output/recorder.py` — sinks implementing a small `FrameSink` protocol.

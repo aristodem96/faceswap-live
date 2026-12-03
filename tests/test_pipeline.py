@@ -12,6 +12,7 @@ from faceswap.core.detector import Detector
 from faceswap.core.errors import FaceSwapError, ModelNotFoundError
 from faceswap.core.frame_slot import LatestSlot
 from faceswap.core.models import LazyModel
+from faceswap.core.mouth_mask import OUTER_LIPS
 from faceswap.core.pipeline import Pipeline, PipelineSettings, ProcessedFrame, pipeline_settings
 from faceswap.core.source_faces import SourceFace
 from faceswap.core.swapper import Swapper
@@ -285,6 +286,10 @@ class FakeLandmarker:
         pts[:33, 0] = (x1 + x2) / 2 + (x2 - x1) / 2 * np.cos(t)
         pts[:33, 1] = (y1 + y2) / 2 + (y2 - y1) / 2 * np.sin(t)
         pts[33:] = [(x1 + x2) / 2, y1 + (y2 - y1) * 0.3]
+        # Outer lips: an ellipse low in the box (center x, 78% height), in contour path order.
+        a = np.linspace(np.pi, -np.pi, len(OUTER_LIPS), endpoint=False)
+        pts[list(OUTER_LIPS), 0] = (x1 + x2) / 2 + (x2 - x1) * 0.15 * np.cos(a)
+        pts[list(OUTER_LIPS), 1] = y1 + (y2 - y1) * 0.78 - (y2 - y1) * 0.05 * np.sin(a)
         return pts
 
 
@@ -324,3 +329,46 @@ def test_oval_mask_skips_landmarks() -> None:
 def test_removed_mask_shape_in_config_falls_back_to_outline() -> None:
     config = AppConfig(mask_shape="square")  # saved by an older version
     assert pipeline_settings(config, make_source()).mask_shape == "outline"
+
+
+def run_mouth(mask_shape: str, mouth: bool) -> tuple[Any, FakeLandmarker]:
+    landmarker = FakeLandmarker()
+    pipeline = Pipeline(
+        LatestSlot(),
+        LatestSlot(),
+        detector=ready(FakeDetector()),
+        landmarker=ready(landmarker),
+        swapper=ready(FakeSwapper()),
+        settings=PipelineSettings(
+            detect_faces=True,
+            swap=True,
+            source=make_source(),
+            mask_shape=mask_shape,
+            mouth_mask=mouth,
+            mouth_size=1.0,
+            mouth_feather=0.0,
+        ),
+    )
+    image = np.zeros((480, 640, 3), np.uint8)  # face box 160..480 x 120..360 (FakeDetector)
+    result = pipeline.process(CapturedFrame(seq=1, t_capture_ns=0, image=image))
+    assert result is not None
+    return result.image, landmarker
+
+
+def test_mouth_mask_keeps_original_mouth() -> None:
+    mouth_center, cheek = (int(120 + 240 * 0.78), 320), (int(120 + 240 * 0.6), 260)
+    for shape in ("outline", "oval"):
+        swapped, landmarker = run_mouth(shape, mouth=True)
+        assert landmarker.calls == 1  # the oval needs landmarks only for the mouth
+        assert swapped[mouth_center].max() == 0, shape  # original (black) mouth
+        assert swapped[cheek].min() == 255, shape  # swapped (white) face around it
+        plain, _ = run_mouth(shape, mouth=False)
+        assert plain[mouth_center].min() == 255, shape
+
+
+def test_mouth_settings_from_config_percent() -> None:
+    config = AppConfig(mouth_mask=True, mouth_mask_size=150, mouth_mask_blur=999)
+    settings = pipeline_settings(config, make_source())
+    assert settings.mouth_mask and settings.mouth_size == 1.5
+    assert settings.mouth_feather == 0.5  # clamped
+    assert pipeline_settings(AppConfig(mouth_mask_size=10), None).mouth_size == 1.0

@@ -42,6 +42,10 @@ class AppConfig:
     swap_model: str = "inswapper_128_fp16"  # core.swap_models.SWAP_MODELS id
     performance_mode: str = "low_latency"  # core.model_hub.PERFORMANCE_MODES id
     mask_shape: str = "outline"  # core.swapper.MASK_SHAPES: outline | oval
+    # Mouth mask (M5): keep the real mouth over the swapped face.
+    mouth_mask: bool = False
+    mouth_mask_size: int = 130  # % of the lip contour (100 = exactly the lips), 100-250
+    mouth_mask_blur: int = 15  # soft edge, % of the mouth width, 0-50
     models_dir: str = ""  # empty = <project>/models
 
     @classmethod

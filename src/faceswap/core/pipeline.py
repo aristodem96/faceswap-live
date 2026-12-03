@@ -38,12 +38,38 @@ from faceswap.core.frame_slot import LatestSlot, SlotClosedError
 from faceswap.core.job_pool import LatestJobPool
 from faceswap.core.landmarks import Landmarker, face_outline, region_mask
 from faceswap.core.models import LazyModel
+from faceswap.core.mouth_mask import (
+    DEFAULT_FEATHER,
+    DEFAULT_SIZE,
+    FEATHER_RANGE,
+    SIZE_RANGE,
+    cut_out,
+    mouth_mask,
+)
 from faceswap.core.source_faces import SourceFace
-from faceswap.core.swapper import MASK_SHAPES, FloatArray, Frame, Matrix, Swapper, paste_back
+from faceswap.core.swapper import (
+    MASK_SHAPES,
+    FloatArray,
+    Frame,
+    Matrix,
+    Swapper,
+    face_mask,
+    paste_back,
+)
 from faceswap.core.tracker import OneEuroFilter, TrackedFace
 from faceswap.utils.fps import FpsMeter, timed
 
 logger = logging.getLogger(__name__)
+
+
+def mouth_size_from_percent(percent: int) -> float:
+    """UI/config percent (100 = exactly the lips) → contour scale, clamped to SIZE_RANGE."""
+    return float(np.clip(percent / 100.0, *SIZE_RANGE))
+
+
+def mouth_feather_from_percent(percent: int) -> float:
+    """UI/config percent of the mouth width → feather fraction, clamped to FEATHER_RANGE."""
+    return float(np.clip(percent / 100.0, *FEATHER_RANGE))
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +81,10 @@ class PipelineSettings:
     source: SourceFace | None = None
     smooth_landmarks: bool = True
     mask_shape: str = "outline"  # core.swapper.MASK_SHAPES
+    # Mouth mask (M5): keep the real mouth; size = lip contour scale, feather = edge / mouth width.
+    mouth_mask: bool = False
+    mouth_size: float = DEFAULT_SIZE
+    mouth_feather: float = DEFAULT_FEATHER
 
 
 def pipeline_settings(
@@ -78,6 +108,9 @@ def pipeline_settings(
         smooth_landmarks=config.smooth_landmarks,
         # Unknown/removed shapes in an old config (e.g. "square") → default outline.
         mask_shape=config.mask_shape if config.mask_shape in MASK_SHAPES else MASK_SHAPES[0],
+        mouth_mask=config.mouth_mask,
+        mouth_size=mouth_size_from_percent(config.mouth_mask_size),
+        mouth_feather=mouth_feather_from_percent(config.mouth_mask_blur),
     )
 
 
@@ -184,7 +217,7 @@ class Pipeline:
         self._latent: tuple[SourceFace, FloatArray] | None = None
         self._finder = FaceFinder()
         self._landmarker = landmarker
-        self._outline_filters: dict[int, OneEuroFilter] = {}  # per track: 106-point smoothing
+        self._landmark_filters: dict[int, OneEuroFilter] = {}  # per track: 106-point smoothing
         self.settings = settings or PipelineSettings()
         self._reported: set[int] = set()  # ids of errors already reported (report once)
         self._stop = threading.Event()
@@ -309,44 +342,60 @@ class Pipeline:
         settings: PipelineSettings,
         timings: dict[str, float],
     ) -> tuple[tuple[Frame, Matrix, FloatArray | None], ...]:
-        """Aligned crop, matrix and blend mask per face. Mask: face outline from landmarks
-        ("outline"; oval until the landmarks model is ready) or None = oval."""
-        outlines: list[NDArray[np.float32] | None] = [None] * len(faces)
-        if settings.mask_shape == "outline":
-            outlines = self._face_masks(frame, faces, settings.smooth_landmarks, timings)
+        """Aligned crop, matrix and blend mask per face.
+
+        Face mask: outline from landmarks ("outline"; the oval until the landmarks model is
+        ready) or the oval. The mouth mask, when enabled, is cut out of it. None = plain oval
+        (paste_back default). Landmarks run only when the outline or the mouth needs them.
+        """
+        points: list[NDArray[np.float32] | None] = [None] * len(faces)
+        if settings.mask_shape == "outline" or settings.mouth_mask:
+            points = self._landmarks(frame, faces, settings.smooth_landmarks, timings)
+        size = swapper.crop_size
         crops = []
         with timed(timings, "align"):
-            for face, outline in zip(faces, outlines, strict=True):
+            for face, pts in zip(faces, points, strict=True):
                 crop, matrix = swapper.align(frame.image, face.kps)
-                mask = None if outline is None else region_mask(outline, matrix, swapper.crop_size)
+                mask: FloatArray | None = None
+                if pts is not None and settings.mask_shape == "outline":
+                    mask = region_mask(face_outline(pts), matrix, size)
+                if pts is not None and settings.mouth_mask:
+                    mouth = mouth_mask(
+                        pts,
+                        matrix,
+                        size,
+                        size=settings.mouth_size,
+                        feather=settings.mouth_feather,
+                    )
+                    mask = cut_out(face_mask(size) if mask is None else mask, mouth)
                 crops.append((crop, matrix, mask))
         return tuple(crops)
 
-    def _face_masks(
+    def _landmarks(
         self,
         frame: CapturedFrame,
         faces: tuple[TrackedFace, ...],
         smooth: bool,
         timings: dict[str, float],
     ) -> list[NDArray[np.float32] | None]:
-        """Face outline per face (frame coords) from 106 landmarks, smoothed per track; None per
-        face while the landmarks model is unavailable (paste-back then uses the ellipse)."""
+        """106 landmarks per face (frame coords), smoothed per track; None per face while the
+        landmarks model is unavailable (paste-back then uses the oval, no mouth mask)."""
         landmarker = self._landmarker.get() if self._landmarker is not None else None
         if landmarker is None:
             return [None] * len(faces)
         live = {face.track_id for face in faces}
-        for track_id in [t for t in self._outline_filters if t not in live]:
-            del self._outline_filters[track_id]
-        outlines: list[NDArray[np.float32] | None] = []
+        for track_id in [t for t in self._landmark_filters if t not in live]:
+            del self._landmark_filters[track_id]
+        result: list[NDArray[np.float32] | None] = []
         t_s = frame.t_capture_ns / 1e9
         with timed(timings, "landmarks"):
             for face in faces:
                 points = landmarker.landmarks(frame.image, face.bbox)
                 if smooth:
-                    flt = self._outline_filters.setdefault(face.track_id, OneEuroFilter())
+                    flt = self._landmark_filters.setdefault(face.track_id, OneEuroFilter())
                     points = flt(points, t_s, scale=float(face.bbox[2] - face.bbox[0]))
-                outlines.append(face_outline(points))
-        return outlines
+                result.append(points)
+        return result
 
     def _make_handler(self, lazy: LazyModel[Swapper]) -> Callable[[SwapJob], None]:
         primary = self._swapper

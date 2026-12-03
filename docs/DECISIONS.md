@@ -237,3 +237,14 @@ Tried a "wide outline" instead (outline sides, forehead raised 0.8-1.0 × brow�
 0.817-0.824 vs 0.802 for the outline, but a visible seam across the scalp on head turns
 (generated vs real skin/stubble). Not worth an option. Square removed (user agreed); masks are
 Face outline (default) and Oval. A saved `"square"` in an old config falls back to outline.
+
+### D29. Mouth mask: cut the lips out of the face blend mask (2026-12-03)
+Goal: keep the user's real mouth (lips, teeth, tongue) so speech looks natural; inswapper renders
+the mouth interior blurred. Options: (a) paste the original mouth ROI over the swapped frame in a
+second pass (Deep-Live-Cam style); (b) multiply the face blend mask by (1 − mouth) in crop space.
+Chose (b): same result (the original pixels show through), no extra full-ROI blend, ~0.02 ms per
+face, and the mouth edge is feathered together with the face. Geometry: outer lip contour of
+2d106det (`OUTER_LIPS`, indices checked on real frames: corners 52/61), scaled around its center by
+"size" (default 130 %), Gaussian edge centered on the contour, width "edge" (default 15 % of the
+mouth width). Works with both face masks (the oval then also needs landmarks). Off by default; the
+UI has "Keep my mouth" + Size/Edge sliders, applied live.

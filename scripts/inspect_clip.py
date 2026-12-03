@@ -6,7 +6,7 @@ different mask settings compared on identical input.
 
 Usage:
     uv run python scripts/inspect_clip.py recordings/clip.mp4 [--mask outline|oval]
-        [--source PHOTO] [--out DIR] [--every 10]
+        [--mouth [--mouth-size 130] [--mouth-blur 15]] [--source PHOTO] [--out DIR] [--every 10]
 """
 
 from __future__ import annotations
@@ -24,7 +24,12 @@ from faceswap.core.detector import lazy_face_detector
 from faceswap.core.frame_slot import LatestSlot
 from faceswap.core.landmarks import lazy_face_landmarker
 from faceswap.core.models import default_models_dir
-from faceswap.core.pipeline import Pipeline, PipelineSettings
+from faceswap.core.pipeline import (
+    Pipeline,
+    PipelineSettings,
+    mouth_feather_from_percent,
+    mouth_size_from_percent,
+)
 from faceswap.core.source_faces import lazy_face_embedder, load_source_face
 from faceswap.core.swap_models import lazy_face_swapper
 
@@ -37,6 +42,9 @@ def main() -> int:
     )
     parser.add_argument("clip", type=Path)
     parser.add_argument("--mask", choices=["outline", "oval"], default="outline")
+    parser.add_argument("--mouth", action="store_true", help="keep the real mouth (M5)")
+    parser.add_argument("--mouth-size", type=int, default=130, help="%% of the lip contour")
+    parser.add_argument("--mouth-blur", type=int, default=15, help="soft edge, %% of mouth width")
     parser.add_argument("--source", type=Path, default=None, help="default: photo from config")
     parser.add_argument("--out", type=Path, default=None, help="default: <clip>_<mask>/")
     parser.add_argument("--every", type=int, default=10, help="save every N-th frame as PNG")
@@ -44,7 +52,8 @@ def main() -> int:
 
     config = AppConfig.load(default_config_path())
     source_path = args.source or Path(config.source_path)
-    out_dir = args.out or args.clip.with_name(f"{args.clip.stem}_{args.mask}")
+    suffix = f"{args.mask}_mouth" if args.mouth else args.mask
+    out_dir = args.out or args.clip.with_name(f"{args.clip.stem}_{suffix}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     models = default_models_dir()
@@ -65,7 +74,13 @@ def main() -> int:
         landmarker=landmarker,
         swapper=swapper,
         settings=PipelineSettings(
-            detect_faces=True, swap=True, source=source, mask_shape=args.mask
+            detect_faces=True,
+            swap=True,
+            source=source,
+            mask_shape=args.mask,
+            mouth_mask=args.mouth,
+            mouth_size=mouth_size_from_percent(args.mouth_size),
+            mouth_feather=mouth_feather_from_percent(args.mouth_blur),
         ),
     )  # not started → process() runs inline, exactly the production stages
 

@@ -300,3 +300,18 @@ def test_mask_choice_is_saved_in_config(qapp: QApplication) -> None:
     assert window.config.mask_shape == "oval"
     assert window._pipeline_settings().mask_shape == "oval"
     window.close()
+
+
+def test_mouth_controls_update_config_and_settings(qapp: QApplication) -> None:
+    window = make_window(FakeCamera())
+    assert not window.mouth_checkbox.isChecked()
+    assert not window.mouth_size_slider.isEnabled()  # sliders follow the checkbox
+    window.mouth_checkbox.setChecked(True)
+    window.mouth_size_slider.setValue(180)
+    window.mouth_blur_slider.setValue(30)
+    assert window.mouth_size_slider.isEnabled() and window.mouth_size_value.text() == "180%"
+    assert (window.config.mouth_mask, window.config.mouth_mask_size) == (True, 180)
+    assert window.config.mouth_mask_blur == 30
+    settings = window._pipeline_settings()
+    assert settings.mouth_mask and settings.mouth_size == 1.8 and settings.mouth_feather == 0.3
+    window.close()
