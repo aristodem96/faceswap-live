@@ -22,6 +22,7 @@ from faceswap.core.errors import FaceSwapError
 from faceswap.core.frame_slot import LatestSlot
 from faceswap.core.models import LazyModel
 from faceswap.core.pipeline import Pipeline, PipelineSettings, ProcessedFrame
+from faceswap.core.swapper import Swapper
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class LiveSession:
         on_started: Callable[[CaptureFormat], None] | None = None,
         source_factory: VideoSourceFactory = open_avfoundation,
         detector: LazyModel[Detector] | None = None,
+        swapper: LazyModel[Swapper] | None = None,
         settings: PipelineSettings | None = None,
     ) -> None:
         self._frames: LatestSlot[CapturedFrame] = LatestSlot()
@@ -69,6 +71,7 @@ class LiveSession:
             self._results,
             on_result=on_result,
             detector=detector,
+            swapper=swapper,
             settings=settings,
             on_error=on_error,
         )

@@ -20,6 +20,9 @@ class CoreBridge(QObject):
     session_started = Signal(int, str)  # session id, human-readable format
     session_error = Signal(int, str, bool)  # session id, message, is camera error (fatal)
     cameras_found = Signal(object)  # list[CameraDevice]
+    source_loaded = Signal(int, object)  # request id, SourceFace
+    source_failed = Signal(int, str)  # request id, message
+    model_failed = Signal(str, str)  # model name, message
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)

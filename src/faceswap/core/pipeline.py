@@ -1,6 +1,6 @@
 """Processing thread: takes the newest captured frame, runs enabled stages, publishes the result.
 
-Stages so far: detect (M2). Swap / mouth mask / enhancement plug in here later.
+Stages: detect (M2) → swap (M3). Mouth mask / enhancement plug in here later.
 """
 
 from __future__ import annotations
@@ -17,6 +17,8 @@ from faceswap.core.detector import DetectedFace, Detector
 from faceswap.core.errors import FaceSwapError
 from faceswap.core.frame_slot import LatestSlot, SlotClosedError
 from faceswap.core.models import LazyModel
+from faceswap.core.source_faces import SourceFace
+from faceswap.core.swapper import FloatArray, Swapper
 from faceswap.utils.fps import FpsMeter, timed
 
 logger = logging.getLogger(__name__)
@@ -27,16 +29,25 @@ class PipelineSettings:
     """Immutable; the UI replaces the whole object (atomic reference swap, no locks needed)."""
 
     detect_faces: bool = True
+    swap: bool = False
+    source: SourceFace | None = None
 
 
-def pipeline_settings(config: AppConfig, *, detector_available: bool = True) -> PipelineSettings:
+def pipeline_settings(
+    config: AppConfig,
+    source: SourceFace | None,
+    *,
+    detector_available: bool = True,
+    swapper_available: bool = True,
+) -> PipelineSettings:
     """Derive which stages run from user-facing settings.
 
     Detection is not a user switch: it runs only when something consumes faces — the debug
-    face view now, the swap from M3 on (DECISIONS D17).
+    face view or the swap (DECISIONS D17).
     """
-    needs_faces = config.show_face_boxes
-    return PipelineSettings(detect_faces=needs_faces and detector_available)
+    swap = config.swap_enabled and source is not None and swapper_available and detector_available
+    detect = (config.show_face_boxes or swap) and detector_available
+    return PipelineSettings(detect_faces=detect, swap=swap, source=source)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +69,7 @@ class Pipeline:
         on_result: Callable[[ProcessedFrame], None] | None = None,
         *,
         detector: LazyModel[Detector] | None = None,
+        swapper: LazyModel[Swapper] | None = None,
         settings: PipelineSettings | None = None,
         on_error: Callable[[FaceSwapError], None] | None = None,
     ) -> None:
@@ -66,6 +78,9 @@ class Pipeline:
         self._on_result = on_result
         self._on_error = on_error
         self._detector = detector
+        self._swapper = swapper
+        # Latent for the current source, computed once per source (identity-keyed).
+        self._latent: tuple[SourceFace, FloatArray] | None = None
         self.settings = settings or PipelineSettings()
         self._reported: set[int] = set()  # ids of errors already reported (report once)
         self._stop = threading.Event()
@@ -109,6 +124,20 @@ class Pipeline:
             else:
                 status = "Loading face detector…"
 
+        if settings.swap and settings.source is not None and faces and self._swapper is not None:
+            swapper = self._swapper.get()
+            if swapper is not None:
+                with timed(timings, "swap"):
+                    latent = self._latent_for(settings.source, swapper)
+                    image = image.copy()  # never modify the captured frame (Original view, M6)
+                    for face in faces:
+                        swapper.swap(image, face.kps, latent)
+            elif (error := self._swapper.error) is not None:
+                self._report(error)
+                status = "Face swapper unavailable"
+            else:
+                status = "Loading face swapper…"
+
         return ProcessedFrame(
             seq=frame.seq,
             t_capture_ns=frame.t_capture_ns,
@@ -118,6 +147,11 @@ class Pipeline:
             faces=faces,
             status=status,
         )
+
+    def _latent_for(self, source: SourceFace, swapper: Swapper) -> FloatArray:
+        if self._latent is None or self._latent[0] is not source:
+            self._latent = (source, swapper.source_latent(source.embedding))
+        return self._latent[1]
 
     def _report(self, error: FaceSwapError) -> None:
         if id(error) in self._reported:

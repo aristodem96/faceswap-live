@@ -1,6 +1,6 @@
 # Architecture
 
-Status: M2 implemented (capture → pipeline[detect] → UI). Later modules are still design.
+Status: M3 implemented (capture → pipeline[detect → swap] → UI). Later modules are still design.
 
 ## Goals that shape the design
 1. Low latency over completeness: always process the *newest* frame; drop stale ones.
@@ -47,7 +47,8 @@ Status: M2 implemented (capture → pipeline[detect] → UI). Later modules are 
 | Detection output | `Face` (insightface) | bbox `float32 (4,)`, kps `float32 (5,2)` in **full-frame** coords |
 | Swap input | aligned crop | `(128,128,3)` via affine `M` from kps (insightface `norm_crop`) |
 | Swap model I/O | ONNX tensors | target `float32 (1,3,128,128)` RGB [0,1]; source latent `float32 (1,512)` |
-| Paste-back | ROI of full frame | BGR uint8; float32 mask only inside ROI |
+| Paste-back | ROI of full frame | BGR uint8; mask warped from 128×128 crop space into the ROI only |
+| Swap output | copy of the frame | the captured frame is never modified (Original view in M6) |
 | Mouth mask | ROI | original-frame mouth region blended with feathered mask |
 | Enhancer | face crop | e.g. `(512,512,3)` RGB float, back to BGR ROI |
 | Result | `ProcessedFrame(seq, image, faces, timings, t_capture_ns)` | BGR `uint8 (720,1280,3)` |
@@ -77,8 +78,10 @@ Exact model tensor layouts are to be verified against the installed insightface/
   CoreML), `DetectedFace(bbox, kps, score)` in frame pixels, `lazy_face_detector()`. Landmark
   module only when mouth mask needs it (M5).
 - `core/tracker.py` — keeps last faces between detections, smooths kps (EMA), decides when to re-detect.
-- `core/source_faces.py` — `SourceFace` (photo, thumbnail, embedding, cached latent); loaded once.
-- `core/swapper.py` — `FaceSwapper` (inswapper ONNX session, custom ROI paste-back).
+- `core/source_faces.py` — `SourceFace(path, embedding, thumbnail, faces_in_photo)`;
+  `FaceEmbedder` (ArcFace w600k_r50, CPU); `load_source_face()` (largest face). Once per photo.
+- `core/swapper.py` — `FaceSwapper` (inswapper on CoreML MLProgram/GPU, `source_latent()` once per
+  source, `swap()` = norm_crop2 → ONNX → ROI-only paste-back with a precomputed 128×128 soft mask).
 - `core/mouth_mask.py` — mask geometry + blending (pure numpy/OpenCV, unit-tested).
 - `core/enhancer.py` — optional GFPGAN/CodeFormer ONNX.
 - `core/pipeline.py` — `Pipeline`: owns the processing thread, applies stages per config, timings.

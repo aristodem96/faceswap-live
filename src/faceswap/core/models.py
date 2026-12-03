@@ -56,6 +56,7 @@ class LazyModel(Generic[M]):
         self._model: M | None = None
         self._error: FaceSwapError | None = None
         self._done = threading.Event()
+        self._callbacks: list[Callable[[LazyModel[M]], None]] = []
 
     @property
     def state(self) -> LoadState:
@@ -66,6 +67,15 @@ class LazyModel(Generic[M]):
     def error(self) -> FaceSwapError | None:
         with self._lock:
             return self._error
+
+    def add_done_callback(self, callback: Callable[[LazyModel[M]], None]) -> None:
+        """Call `callback(self)` once loading finished (ready or failed) — immediately if it
+        already has. Runs in the loader thread otherwise: marshal to the UI thread yourself."""
+        with self._lock:
+            if self._state not in ("ready", "failed"):
+                self._callbacks.append(callback)
+                return
+        callback(self)
 
     def request(self) -> None:
         """Start loading in the background if not started yet."""
@@ -102,8 +112,14 @@ class LazyModel(Generic[M]):
             self._model = model
             self._error = error
             self._state = "ready" if error is None else "failed"
+            callbacks, self._callbacks = self._callbacks, []
         if error is not None:
             logger.error("%s", error)
         else:
             logger.info("%s loaded", self.name)
         self._done.set()
+        for callback in callbacks:
+            try:
+                callback(self)
+            except Exception:
+                logger.exception("Callback for %s failed", self.name)

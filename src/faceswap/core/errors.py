@@ -23,3 +23,11 @@ class ModelNotFoundError(FaceSwapError):
 
 class ModelLoadError(FaceSwapError):
     """A model file exists but could not be loaded / initialized."""
+
+
+class NoFaceFoundError(FaceSwapError):
+    """The source photo contains no detectable face."""
+
+
+class ImageReadError(FaceSwapError):
+    """An image file cannot be read/decoded."""

@@ -54,6 +54,16 @@ MANIFEST: dict[str, ModelSpec] = {
             expected_files=("buffalo_l/det_10g.onnx", "buffalo_l/w600k_r50.onnx"),
             license="InsightFace model zoo: non-commercial research use only",
         ),
+        ModelSpec(
+            name="inswapper_128",
+            url="https://github.com/deepinsight/insightface/releases/download/model-zoo/inswapper_128.onnx",
+            size=554_253_681,
+            # Pinned on first download 2026-12-03 (release asset last-modified 2026-09-03).
+            sha256="e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af",
+            kind="file",
+            expected_files=("inswapper_128.onnx",),
+            license="InsightFace inswapper: non-commercial research use only",
+        ),
     ]
 }
 

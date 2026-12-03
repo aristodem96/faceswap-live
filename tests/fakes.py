@@ -95,3 +95,25 @@ class FakeDetector:
             np.float32,
         )
         return [DetectedFace(bbox=bbox, kps=kps, score=0.99)]
+
+
+class FakeSwapper:
+    """Paints a white 9x9 square at the nose landmark; latent = embedding."""
+
+    def __init__(self) -> None:
+        self.latents: list[Any] = []
+
+    def source_latent(self, embedding: Any) -> Any:
+        latent = np.asarray(embedding, np.float32).reshape(1, -1)
+        self.latents.append(latent)
+        return latent
+
+    def swap(self, frame: Any, kps: Any, latent: Any) -> None:
+        x, y = (int(v) for v in kps[2])
+        frame[max(y - 4, 0) : y + 5, max(x - 4, 0) : x + 5] = 255
+
+
+class FakeEmbedder:
+    def embed(self, image: Any, kps: Any) -> Any:
+        v = np.ones(512, np.float32)
+        return v / np.linalg.norm(v)

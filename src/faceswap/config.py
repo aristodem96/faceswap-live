@@ -31,6 +31,9 @@ class AppConfig:
     # Face detection (M2). Detection runs only when something needs faces (see
     # core.pipeline.pipeline_settings); there is no separate "detect" switch (DECISIONS D17).
     show_face_boxes: bool = True  # debug view: boxes + landmarks on the preview
+    # Face swap (M3)
+    swap_enabled: bool = True
+    source_path: str = ""  # last loaded source photo
     det_size: int = 640  # square detector input; multiple of 32
     det_thresh: float = 0.5
     models_dir: str = ""  # empty = <project>/models

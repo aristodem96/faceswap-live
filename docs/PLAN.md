@@ -36,11 +36,14 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Visual check by user: box + landmarks follow the face, FPS / detect ms in overlay
 
 ## M3 — Face swap (single source)
-- [ ] Add `inswapper_128.onnx` to download manifest — **ask before downloading** (source, size, license)
-- [ ] `core/source_faces.py`: load photo → detect → embedding computed once; "no face found" error
-- [ ] `core/swapper.py`: inswapper wrapper (source latent cached), paste-back
-- [ ] UI: load source photo, toggle swap on/off
-- [ ] Visual check by user; record baseline FPS + stage timings in Known issues / DECISIONS
+- [x] `inswapper_128.onnx` in download manifest (official insightface release, SHA256 pinned) — downloaded with user approval
+- [x] `core/source_faces.py`: photo → largest face → ArcFace embedding once (CPU); `NoFaceFoundError`, `ImageReadError`
+- [x] `core/swapper.py`: inswapper on CoreML MLProgram/GPU, latent cached per source, ROI-only paste-back with precomputed soft mask
+- [x] Pipeline swap stage (works on a copy; detection auto-enabled), timings in overlay
+- [x] UI: "Load face…" + thumbnail, "Swap" toggle, source path persisted; model load failures reported once per model, non-fatal
+- [x] Tests: paste-back geometry, fake swapper pipeline/UI, real swap identity check on sample photo (marked `models`)
+- [x] Baseline measured (camera, 1 face): 13.5 fps processed, swap 65 ms, detect 10 ms (see D18)
+- [x] Visual check by user: swap works, no visible seams; overlay 12.8 fps, swap 66 ms, detect 11 ms, latency 112 ms
 
 ## M4 — Performance ≥25 FPS @720p
 - [ ] `scripts/benchmark.py` (camera or video file, warm-up, p50/p95 per stage)
@@ -49,6 +52,7 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [ ] Detect every N frames + tracking/kps smoothing between detections
 - [ ] ROI-only paste-back, buffer reuse, minimize color conversions/copies
 - [ ] Compare CoreML options vs CPU EP per model; pick best
+- [ ] Get inswapper well below 66 ms: FP16 model for the Neural Engine (convert locally or download; ask first), pipelining detect/swap (see D18)
 - [ ] Check CoreML reduced precision (FP16) doesn't visibly degrade swap quality vs CPU (see D10)
 - [ ] Reach ≥25 FPS (document numbers in DECISIONS)
 
@@ -91,5 +95,10 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
   stop 17 ms. Opening the camera takes ~1.5 s (AVFoundation).
 - M2 headless on FaceTime camera: 30 fps captured / 29.9 processed, detect p50 11.3 ms (p95 13.6),
   detector load 4.5 s (CoreML compile) in background.
+- M3 baseline (FaceTime camera, 1 face): process 13.5 fps (camera 30), swap p50 65 ms, detect 10 ms,
+  capture->processed 93 ms. inswapper FP32 on CoreML GPU is the bottleneck → M4.
+- insightface `face_align.estimate_norm` uses `SimilarityTransform.estimate`, deprecated in
+  scikit-image 0.26 and removed in 2.2 → FutureWarning; replace with our own alignment in M4 or pin
+  scikit-image < 2.2.
 - OpenCV prints a harmless "out device of bound" line to stderr when probing; it bypasses
   `cv2.utils.logging` (native AVFoundation backend output).

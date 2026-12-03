@@ -100,3 +100,25 @@ User feedback: two checkboxes ("Detect faces" + "Show faces") were confusing. De
 internal stage; `core.pipeline.pipeline_settings(config)` enables it when a consumer is on —
 the "Show faces" debug view now, the swap from M3 on. The detector still preloads at app start.
 On a detector error "Show faces" is unchecked and disabled for this run only (config unchanged).
+
+### D18. inswapper on CoreML MLProgram + GPU, own ROI paste-back (2026-12-03)
+Measured per face (inswapper_128 FP32, M3 Pro), p50:
+| Provider / options | time | max diff vs CPU (0-255) |
+|---|---|---|
+| CPU EP | 732 ms | — |
+| CoreML NeuralNetwork, ALL | 91 ms | 5.8 |
+| CoreML MLProgram, ALL or CPUAndGPU | **66 ms** | 0.0 |
+| CoreML MLProgram, CPUAndNeuralEngine / CPUOnly | 298 ms | 0.0 |
+With MLProgram the whole graph runs on CoreML (1 partition); `SpecializationStrategy` and
+`AllowLowPrecisionAccumulationOnGPU` change nothing. The FP32 model does not use the Neural Engine.
+→ use MLProgram + CPUAndGPU. 66 ms caps the pipeline at ~14 fps with one face — M4 must attack it
+(FP16 model for the ANE, pipelining). Paste-back: insightface's `INSwapper.get()` recomputes the
+latent per call and does several full-frame warps/erode/blur; ours warps a precomputed 128×128 soft
+mask into the face ROI only (~3 ms). Identity check on the sample photo: ArcFace similarity to the
+source 0.84–0.95 after swap (≈0 before).
+
+### D19. Model load failures reach the UI via LazyModel done-callbacks (2026-12-03)
+Found by a UI test: when a model failed before Start, the pipeline never touched it (stage
+disabled), so the user saw no message. `LazyModel.add_done_callback` → `model_failed` signal →
+one message per model + affected controls disabled for this run (config untouched).
+ArcFace for source photos runs on CPU (once per photo; avoids another CoreML compile).

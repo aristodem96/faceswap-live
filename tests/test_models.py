@@ -56,3 +56,12 @@ def test_require_files_lists_all_missing(tmp_path: Path) -> None:
 def test_resolve_models_dir(tmp_path: Path) -> None:
     assert resolve_models_dir(str(tmp_path)) == tmp_path
     assert resolve_models_dir("").name == "models"
+
+
+def test_done_callback_before_and_after_load() -> None:
+    lazy = LazyModel("x", lambda: "model")
+    seen: list[str] = []
+    lazy.add_done_callback(lambda m: seen.append(f"early:{m.state}"))
+    lazy.wait(2.0)
+    lazy.add_done_callback(lambda m: seen.append(f"late:{m.state}"))
+    assert seen == ["early:ready", "late:ready"]

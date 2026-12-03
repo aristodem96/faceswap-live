@@ -6,13 +6,15 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Protocol
 
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -36,6 +38,13 @@ from faceswap.core.permissions import (
 )
 from faceswap.core.pipeline import PipelineSettings, ProcessedFrame, pipeline_settings
 from faceswap.core.session import LiveSession, SessionStats
+from faceswap.core.source_faces import (
+    Embedder,
+    SourceFace,
+    lazy_face_embedder,
+    load_source_face,
+)
+from faceswap.core.swapper import Swapper, lazy_face_swapper
 from faceswap.ui.bridge import CoreBridge
 from faceswap.ui.overlay import format_overlay
 from faceswap.ui.video_widget import VideoWidget
@@ -65,6 +74,7 @@ class SessionFactory(Protocol):
         on_error: Callable[[FaceSwapError], None],
         on_started: Callable[[CaptureFormat], None],
         detector: LazyModel[Detector] | None,
+        swapper: LazyModel[Swapper] | None,
         settings: PipelineSettings,
     ) -> Session: ...
 
@@ -79,6 +89,8 @@ class MainWindow(QMainWindow):
         access_check: Callable[[], CameraAccess] = camera_access,
         access_request: Callable[[], CameraAccess] = request_camera_access_on_main_thread,
         detector: LazyModel[Detector] | None = None,
+        swapper: LazyModel[Swapper] | None = None,
+        embedder: LazyModel[Embedder] | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("FaceSwap Live")
@@ -90,20 +102,26 @@ class MainWindow(QMainWindow):
         self._session: Session | None = None
         self._session_id = 0
         self._display_fps = FpsMeter()
-        # Shared across sessions; loads in the background (CoreML init takes seconds).
+        # Models are shared across sessions and load in the background (CoreML init takes
+        # seconds), so they are usually ready by the time the user presses Start.
+        models_dir = resolve_models_dir(config.models_dir)
         self.detector = detector or lazy_face_detector(
-            resolve_models_dir(config.models_dir),
-            det_size=config.det_size,
-            det_thresh=config.det_thresh,
+            models_dir, det_size=config.det_size, det_thresh=config.det_thresh
         )
-        self.detector.request()  # always: the swap (M3) needs it too; ready by the time of Start
-        self._detector_failed = False
+        self.swapper = swapper or lazy_face_swapper(models_dir)
+        self.embedder = embedder or lazy_face_embedder(models_dir)
+        self._source: SourceFace | None = None
+        self._source_request = 0  # ignore results of superseded loads
 
         self.bridge = CoreBridge(self)
         self.bridge.result_ready.connect(self._on_result_ready)
         self.bridge.session_started.connect(self._on_session_started)
         self.bridge.session_error.connect(self._on_session_error)
         self.bridge.cameras_found.connect(self._on_cameras_found)
+        self.bridge.source_loaded.connect(self._on_source_loaded)
+        self.bridge.source_failed.connect(self._on_source_failed)
+        self.bridge.model_failed.connect(self._on_model_failed)
+        self._model_errors_shown: set[str] = set()
 
         self.video = VideoWidget()
         self.camera_combo = QComboBox()
@@ -125,6 +143,18 @@ class MainWindow(QMainWindow):
         )
         self.boxes_checkbox.setChecked(config.show_face_boxes)
         self.boxes_checkbox.toggled.connect(self._on_boxes_toggled)
+        self.load_face_button = QPushButton("Load face…")
+        self.load_face_button.setToolTip("Choose a photo with the face to swap in")
+        self.load_face_button.clicked.connect(self.choose_source)
+        self.source_thumb = QLabel()
+        self.source_thumb.setFixedSize(48, 48)
+        self.source_thumb.setScaledContents(True)
+        self.source_thumb.setStyleSheet("border: 1px solid #555;")
+        self.source_label = QLabel("No face loaded")
+        self.swap_checkbox = QCheckBox("Swap")
+        self.swap_checkbox.setToolTip("Replace faces in the video with the loaded face")
+        self.swap_checkbox.setChecked(config.swap_enabled)
+        self.swap_checkbox.toggled.connect(self._on_swap_toggled)
 
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Camera:"))
@@ -135,8 +165,16 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.boxes_checkbox)
         controls.addWidget(self.overlay_checkbox)
 
+        source_row = QHBoxLayout()
+        source_row.addWidget(self.load_face_button)
+        source_row.addWidget(self.source_thumb)
+        source_row.addWidget(self.source_label)
+        source_row.addStretch(1)
+        source_row.addWidget(self.swap_checkbox)
+
         root = QVBoxLayout()
         root.addLayout(controls)
+        root.addLayout(source_row)
         root.addWidget(self.video, stretch=1)
         central = QWidget()
         central.setLayout(root)
@@ -144,6 +182,15 @@ class MainWindow(QMainWindow):
 
         # After the window is shown: a permission prompt may block the main thread.
         QTimer.singleShot(0, self.refresh_cameras)
+        bridge = self.bridge
+        for lazy in (self.detector, self.swapper, self.embedder):
+            lazy.add_done_callback(
+                lambda m: bridge.model_failed.emit(m.name, str(m.error)) if m.error else None
+            )
+        self.detector.request()
+        self.swapper.request()
+        if config.source_path and Path(config.source_path).is_file():
+            self.load_source(Path(config.source_path))
 
     # ------------------------------------------------------------------ cameras
 
@@ -231,6 +278,7 @@ class MainWindow(QMainWindow):
                 sid, f"{fmt.width}x{fmt.height} @ {fmt.fps:.0f} fps"
             ),
             detector=self.detector,
+            swapper=self.swapper,
             settings=self._pipeline_settings(),
         )
         self._display_fps.reset()
@@ -263,18 +311,37 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Camera error")
             QMessageBox.warning(self, "Camera error", message)
             return
-        # Model problems are not fatal: keep the camera running, turn the feature off for this
-        # run only — the saved preference stays, so the next launch tries again.
-        self._detector_failed = True
-        self.boxes_checkbox.blockSignals(True)
-        self.boxes_checkbox.setChecked(False)
-        self.boxes_checkbox.blockSignals(False)
-        self.boxes_checkbox.setEnabled(False)
-        self.boxes_checkbox.setToolTip(f"Face detection unavailable: {message}")
+        # Model problems are not fatal: keep the camera running, turn the affected features off.
+        # The message box itself comes from _on_model_failed (once per model).
+        self._apply_model_failures(message)
+
+    def _on_model_failed(self, name: str, message: str) -> None:
+        self._apply_model_failures(message)
+        if name in self._model_errors_shown:
+            return
+        self._model_errors_shown.add(name)
+        QMessageBox.warning(self, f"{name.capitalize()} unavailable", message)
+
+    def _apply_model_failures(self, message: str) -> None:
+        """Disable controls whose model failed to load, for this run only — the config (saved
+        preferences) is not touched, so the next launch tries again."""
+        if self.detector.state == "failed" or self.embedder.state == "failed":
+            self.load_face_button.setEnabled(False)
+            self.load_face_button.setToolTip(f"Unavailable: {message}")
+        disabled: list[QCheckBox] = []
+        if self.detector.state == "failed":
+            disabled += [self.boxes_checkbox, self.swap_checkbox]
+        if self.swapper.state == "failed":
+            disabled.append(self.swap_checkbox)
+        for box in disabled:
+            box.blockSignals(True)
+            box.setChecked(False)
+            box.blockSignals(False)
+            box.setEnabled(False)
+            box.setToolTip(f"Unavailable: {message}")
         if self._session is not None:
             self._session.update_settings(self._pipeline_settings())
-        self.statusBar().showMessage("Face detection unavailable")
-        QMessageBox.warning(self, "Face detection unavailable", message)
+        self.statusBar().showMessage("Some features are unavailable (missing model)")
 
     def _on_result_ready(self) -> None:
         self.bridge.ack_result()
@@ -303,7 +370,82 @@ class MainWindow(QMainWindow):
             self.video.update()
 
     def _pipeline_settings(self) -> PipelineSettings:
-        return pipeline_settings(self.config, detector_available=not self._detector_failed)
+        return pipeline_settings(
+            self.config,
+            self._source,
+            detector_available=self.detector.state != "failed",
+            swapper_available=self.swapper.state != "failed",
+        )
+
+    def _on_swap_toggled(self, checked: bool) -> None:
+        self.config.swap_enabled = checked
+        if self._session is not None:
+            self._session.update_settings(self._pipeline_settings())
+
+    # ------------------------------------------------------------------ source face
+
+    def choose_source(self) -> None:
+        start_dir = str(Path(self.config.source_path).parent) if self.config.source_path else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose a face photo", start_dir, "Images (*.jpg *.jpeg *.png *.bmp *.webp)"
+        )
+        if path:
+            self.load_source(Path(path))
+
+    def load_source(self, path: Path) -> None:
+        """Detect + embed the face in a background thread (models may still be loading)."""
+        self._source_request += 1
+        request = self._source_request
+        self.load_face_button.setEnabled(False)
+        self.source_label.setText(f"Loading {path.name}…")
+        bridge, detector, embedder = self.bridge, self.detector, self.embedder
+
+        def work() -> None:
+            try:
+                det = detector.wait(120)
+                emb = embedder.wait(120)
+                if det is None or emb is None:
+                    error = detector.error or embedder.error
+                    raise error or RuntimeError("models did not load in time")
+                bridge.source_loaded.emit(request, load_source_face(path, det, emb))
+            except Exception as exc:
+                bridge.source_failed.emit(request, str(exc))
+
+        threading.Thread(target=work, name="load-source", daemon=True).start()
+
+    def _on_source_loaded(self, request: int, source: SourceFace) -> None:
+        if request != self._source_request:
+            return
+        self.load_face_button.setEnabled(True)
+        self._source = source
+        self.config.source_path = str(source.path)
+        thumb = source.thumbnail
+        image = QImage(
+            thumb.data,
+            thumb.shape[1],
+            thumb.shape[0],
+            thumb.strides[0],
+            QImage.Format.Format_BGR888,
+        ).copy()  # own the pixels: the numpy buffer is not kept alive by QPixmap
+        self.source_thumb.setPixmap(QPixmap.fromImage(image))
+        self.source_label.setText(source.path.name)
+        self.source_label.setToolTip(str(source.path))
+        if source.faces_in_photo > 1:
+            self.statusBar().showMessage(
+                f"{source.faces_in_photo} faces in the photo — using the largest one", 6000
+            )
+        if self._session is not None:
+            self._session.update_settings(self._pipeline_settings())
+
+    def _on_source_failed(self, request: int, message: str) -> None:
+        if request != self._source_request:
+            return
+        self.load_face_button.setEnabled(True)
+        self.source_label.setText(self._source.path.name if self._source else "No face loaded")
+        if self.detector.state == "failed" or self.embedder.state == "failed":
+            self._apply_model_failures(message)
+            return  # _on_model_failed shows the message
+        QMessageBox.warning(self, "Cannot use this photo", message)
 
     def _on_boxes_toggled(self, checked: bool) -> None:
         self.config.show_face_boxes = checked

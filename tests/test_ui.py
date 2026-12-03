@@ -24,7 +24,7 @@ from faceswap.core.pipeline import ProcessedFrame
 from faceswap.core.session import LiveSession, SessionStats
 from faceswap.ui.main_window import MainWindow
 from faceswap.ui.overlay import format_overlay
-from tests.fakes import FakeCamera, FakeDetector
+from tests.fakes import FakeCamera, FakeDetector, FakeEmbedder, FakeSwapper
 
 
 @pytest.fixture(scope="module")
@@ -51,6 +51,7 @@ def make_window(
     access_after_request: CameraAccess = CameraAccess.AUTHORIZED,
     requests: list[int] | None = None,
     detector: LazyModel[Detector] | None = None,
+    swapper: LazyModel[Any] | None = None,
 ) -> MainWindow:
     def request() -> CameraAccess:
         if requests is not None:
@@ -70,6 +71,8 @@ def make_window(
         access_check=lambda: access,
         access_request=request,
         detector=detector or LazyModel("det", FakeDetector),
+        swapper=swapper or LazyModel("sw", FakeSwapper),
+        embedder=LazyModel("emb", FakeEmbedder),
     )
 
 
@@ -196,5 +199,81 @@ def test_detector_error_is_not_fatal(qapp: QApplication, monkeypatch: pytest.Mon
     assert not window.boxes_checkbox.isChecked()
     assert not window.boxes_checkbox.isEnabled()
     assert window.config.show_face_boxes, "error must not overwrite the saved preference"
+    window.stop_session()
+    window.close()
+
+
+def write_photo(tmp_path: Any) -> Any:
+    import cv2
+    import numpy as np
+
+    path = tmp_path / "me.png"
+    cv2.imwrite(str(path), np.full((300, 400, 3), 128, np.uint8))
+    return path
+
+
+def test_load_source_and_swap(qapp: QApplication, tmp_path: Any) -> None:
+    window = make_window(FakeCamera(fps=100))
+    window.boxes_checkbox.setChecked(False)
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.start_session()
+    window.load_source(write_photo(tmp_path))
+    assert process_until(qapp, lambda: window._source is not None)
+    assert window.source_label.text() == "me.png"
+    assert window.config.source_path.endswith("me.png")
+    assert not window.source_thumb.pixmap().isNull()
+    # Swapped frames contain the fake swapper's white square.
+    assert process_until(
+        qapp, lambda: window.video._frame is not None and window.video._frame.max() == 255
+    )
+    window.swap_checkbox.setChecked(False)
+    assert process_until(
+        qapp, lambda: window.video._frame is not None and window.video._frame.max() < 255
+    )
+    window.stop_session()
+    window.close()
+
+
+def test_source_without_face_shows_message(
+    qapp: QApplication, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    class NoFaces:
+        def detect(self, image: Any) -> list[Any]:
+            return []
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    window = make_window(FakeCamera(), detector=LazyModel("det", NoFaces))
+    window.load_source(write_photo(tmp_path))
+    assert process_until(qapp, lambda: bool(shown))
+    assert "No face found" in shown[0]
+    assert window._source is None
+    assert window.load_face_button.isEnabled()
+    window.close()
+
+
+def test_missing_swapper_disables_swap_only(
+    qapp: QApplication, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+
+    def broken() -> Any:
+        raise ModelNotFoundError("Missing model file(s): inswapper_128.onnx")
+
+    window = make_window(FakeCamera(fps=100), swapper=LazyModel("sw", broken))
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.start_session()
+    window.load_source(write_photo(tmp_path))
+    assert process_until(qapp, lambda: bool(shown))
+    assert "inswapper_128.onnx" in shown[0]
+    assert window.is_running
+    assert not window.swap_checkbox.isEnabled()
+    assert window.boxes_checkbox.isEnabled()
+    assert window.config.swap_enabled
     window.stop_session()
     window.close()
