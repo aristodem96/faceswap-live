@@ -109,6 +109,7 @@ HELP_TEXT = """Keyboard shortcuts (click the video first if a text field has foc
 Tips
   • Calls: Mode "Low latency" keeps lips in sync with your voice; Enhance "Off" gives
     the most FPS. Pick "OBS Virtual Camera" as the camera in the call app.
+    WhatsApp: call from web.whatsapp.com in Chrome (the Mac app shows black).
   • Recordings: picture and sound stay in sync in the file in any mode, so "Smooth" and an
     enhancer are fine there.
   • Mask "Oval" is the safest; "Face outline" follows your jaw line.

@@ -106,6 +106,7 @@ Settings are saved automatically (`~/Library/Application Support/FaceSwapLive/co
 2. In FaceSwap Live tick **Virtual camera** and press **Start**; the overlay shows
    `VCam 30 fps OBS Virtual Camera`.
 3. In the call app choose the camera **OBS Virtual Camera** (FaceTime: menu bar → **Video**).
+   **WhatsApp:** use it in Chrome at web.whatsapp.com (the Mac app shows a black picture).
 
 The virtual camera always sends 30 fps (the newest frame is repeated) without the overlay.
 
@@ -122,7 +123,7 @@ file in any mode. Video is H.264 (software encoder), audio AAC.
 | Recording has no sound / "No access to the microphone" | Same place → **Microphone**. |
 | "Virtual camera is not available" | Do the OBS steps above. If OBS itself runs its virtual camera, stop it. |
 | Call app does not list OBS Virtual Camera | Restart the Mac after approving the extension, then restart the call app. |
-| **WhatsApp for Mac** shows a black picture | Not fixable here: WhatsApp accepts only `420v` cameras, OBS publishes `32BGRA` (and WhatsApp does not support virtual cameras). Use FaceTime, Zoom, Meet, Discord or Telegram. |
+| **WhatsApp for Mac** shows a black picture | The WhatsApp app accepts only `420v` cameras and OBS publishes `32BGRA`. Call from **WhatsApp in Chrome** instead: web.whatsapp.com → link the phone → video call → camera **OBS Virtual Camera** (camera icon in the address bar). Works. |
 | "No face in view" | Face the camera with even light; the swap pauses while no face is found. |
 | Low FPS | Enhance → Off, Mode → Smooth, close other GPU-heavy apps. |
 

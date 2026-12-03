@@ -493,3 +493,13 @@ terminal and internet, permissions stay with Terminal. Chose (a), dev dependency
   dependency): the python.org Python the app is built from looks for certificates in its
   installer folder, so on another Mac every model download failed with
   CERTIFICATE_VERIFY_FAILED. Reproduced here with a bogus SSL_CERT_FILE; certifi fixes it.
+
+### D47. WhatsApp: call from WhatsApp Web in Chrome, no own camera extension (2026-12-03)
+Follow-up to D39. An own CMIO camera extension publishing `420v` would fix the WhatsApp for Mac
+app, but macOS installs camera extensions only from apps signed by a paid Apple Developer Program
+team (a free Personal Team lacks `com.apple.developer.system-extension.install`); the only free
+route is disabling SIP on every Mac — rejected. The user does not want the $99/year membership.
+Since July 2026 WhatsApp Web (web.whatsapp.com) has voice/video calls in the browser, and Chrome
+accepts the `32BGRA` OBS Virtual Camera. User test: FaceSwap Live → OBS Virtual Camera →
+WhatsApp Web in Chrome works. Documented in README and the in-app tips; no code change. Revisit
+the extension only if a paid membership becomes acceptable.
