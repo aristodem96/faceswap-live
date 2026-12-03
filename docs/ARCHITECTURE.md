@@ -67,6 +67,7 @@ Inside processing (M4, D23–D25):
 | Swap model I/O | ONNX tensors | target `float32 (1,3,128,128)` RGB [0,1]; source latent `float32 (1,512)` |
 | Paste-back | ROI of full frame | BGR uint8; mask warped from 128×128 crop space into the ROI only |
 | Swap output | copy of the frame | the captured frame is never modified (Original view in M6) |
+| AI masks | crop space | XSeg occlusion and BiSeNet regions from the camera crop, on the swap worker's mask threads while the face is generated; final = shape ∩ occlusion − mouth (D48) |
 | Mouth mask | crop space | outer-lip contour (scaled, feathered) cut out of the face blend mask: alpha = face × (1 − mouth), no extra paste (D29) |
 | Enhancer | face crop | e.g. `(512,512,3)` RGB float, back to BGR ROI |
 | Result | `ProcessedFrame(seq, image, faces, timings, t_capture_ns)` | BGR `uint8 (720,1280,3)` |
@@ -105,7 +106,11 @@ Inside processing (M4, D23–D25):
   per source; `generate(aligned, latent)`), `paste_back()` (ROI only, precomputed 128×128 soft
   mask, elliptical), `swap_face()`; `Swapper` is the per-model adapter (D24).
 - `core/job_pool.py` — `LatestJobPool` (N worker threads, newest job wins).
-- `core/swap_models.py` — registry of selectable swap models (`SWAP_MODELS`, files present only).
+- `core/swap_models.py` — registry of selectable swap models (`SWAP_MODELS`: inswapper FP16/FP32,
+  HyperSwap 256; downloadable ones offered in the UI; M3 Pro reference times for the hints).
+- `core/face_masks.py` — AI masks from the camera crop: `Occluder` (XSeg, GPU), `FaceParser`
+  (BiSeNet, Neural Engine only) (D48).
+- `core/color_match.py` — `match_color()`: LAB mean/std transfer, swapped crop → camera crop (D48).
 - `core/model_hub.py` — `PERFORMANCE_MODES`, `ModelHub` (creates + caches LazyModels per choice).
 - `core/mouth_mask.py` — mouth mask geometry from the 106 landmarks (`OUTER_LIPS`), `cut_out`
   (pure numpy/OpenCV, unit-tested).

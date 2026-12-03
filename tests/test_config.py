@@ -88,3 +88,13 @@ def test_autosaver_survives_unwritable_path(tmp_path: Path) -> None:
     saver = ConfigAutosaver(config, blocker / "config.json")
     config.enhance_strength = 10
     assert saver.maybe_save() is False  # logged, no exception
+
+
+def test_old_config_moves_from_inswapper_to_hyperswap_once() -> None:
+    from faceswap.config import AppConfig
+
+    old = AppConfig.from_dict({"swap_model": "inswapper_128_fp16"})  # saved before D48
+    assert old.swap_model == "hyperswap_1a_256" and old.swap_model_version == 2
+    chosen = AppConfig.from_dict({"swap_model": "inswapper_128_fp16", "swap_model_version": 2})
+    assert chosen.swap_model == "inswapper_128_fp16"  # picked again after the switch: kept
+    assert AppConfig.from_dict({"swap_model": "inswapper_128"}).swap_model == "inswapper_128"

@@ -32,11 +32,11 @@ def local_spec(tmp_path: Path, payload: bytes, *, kind: str = "file", name: str 
 
 
 def test_missing_required(tmp_path: Path) -> None:
-    assert [s.name for s in missing_required(tmp_path)] == ["buffalo_l", "inswapper_128"]
+    assert [s.name for s in missing_required(tmp_path)] == ["buffalo_l", "hyperswap_1a_256"]
     for f in MANIFEST["buffalo_l"].expected_files:
         (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / f).write_bytes(b"x")
-    (tmp_path / INSWAPPER_FP16).write_bytes(b"x")  # FP16 alone is enough
+    (tmp_path / INSWAPPER_FP16).write_bytes(b"x")  # any swap model is enough (inswapper FP16)
     assert missing_required(tmp_path) == []
 
 
@@ -112,3 +112,42 @@ def test_downloads_use_certifi_not_the_python_installer_certificates() -> None:
     ctx = ssl_context()
     assert len(ctx.get_ca_certs()) > 50  # loaded from certifi's bundle
     assert certifi.where().endswith("cacert.pem")
+
+
+def test_download_choices_preselect_only_what_the_app_needs(tmp_path: Path) -> None:
+    from faceswap.core.model_catalog import download_choices, selection_problem
+
+    choices = {c.spec.name: c for c in download_choices(tmp_path)}
+    assert set(choices) == set(MANIFEST)  # nothing installed: everything offered
+    assert choices["buffalo_l"].checked and choices["buffalo_l"].locked
+    assert choices["hyperswap_1a_256"].checked and not choices["hyperswap_1a_256"].locked
+    assert [n for n, c in choices.items() if c.checked] == ["buffalo_l", "hyperswap_1a_256"]
+    assert choices["inswapper_128"].group == "swap" and choices["xseg_1"].group == "optional"
+    swap = [c.spec.name for c in download_choices(tmp_path) if c.group == "swap"]
+    assert swap == [
+        "hyperswap_1a_256",
+        "hyperswap_1b_256",
+        "hyperswap_1c_256",
+        "inswapper_128",
+    ]
+    groups = [c.group for c in download_choices(tmp_path)]
+    assert groups == sorted(groups, key=["required", "swap", "optional"].index)
+
+    assert selection_problem(tmp_path, ["buffalo_l", "inswapper_128"]) == ""
+    assert "swap model" in selection_problem(tmp_path, ["buffalo_l", "xseg_1"])
+    assert "buffalo_l" in selection_problem(tmp_path, ["hyperswap_1a_256"])
+
+    (tmp_path / INSWAPPER_FP16).write_bytes(b"x")  # has a swap model now
+    choices = {c.spec.name: c for c in download_choices(tmp_path)}
+    assert not choices["hyperswap_1a_256"].checked  # nothing more is needed for swapping
+    assert selection_problem(tmp_path, ["buffalo_l"]) == ""
+
+
+def test_every_model_explains_itself() -> None:
+    for spec in MANIFEST.values():
+        assert spec.title and spec.advice, spec.name
+    assert {s.name for s in MANIFEST.values() if s.recommended} == {
+        "buffalo_l",
+        "hyperswap_1a_256",
+        "xseg_1",
+    }

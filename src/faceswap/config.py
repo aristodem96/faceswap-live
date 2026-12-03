@@ -41,9 +41,14 @@ class AppConfig:
     detector_input_size: int = 320
     det_thresh: float = 0.5
     smooth_landmarks: bool = True  # One Euro filter on landmarks (M4, core.tracker)
-    swap_model: str = "inswapper_128_fp16"  # core.swap_models.SWAP_MODELS id
+    swap_model: str = "hyperswap_1a_256"  # core.swap_models.SWAP_MODELS id (D48)
+    # 2 = saved after HyperSwap became the default; older configs move inswapper FP16 → HyperSwap
+    # once (inswapper was the only real choice then, not a preference).
+    swap_model_version: int = 2
     performance_mode: str = "low_latency"  # core.model_hub.PERFORMANCE_MODES id
-    mask_shape: str = "oval"  # core.swapper.MASK_SHAPES: oval | outline (DECISIONS D34)
+    mask_shape: str = "oval"  # core.swapper.MASK_SHAPES: oval | outline | parsing (D34, D48)
+    occlusion_mask: bool = False  # XSeg: hands/objects in front of the face stay visible (D48)
+    color_match: bool = False  # swapped face takes the camera face's colors/brightness (D48)
     # Mouth mask (M5): keep the real mouth over the swapped face.
     mouth_mask: bool = False
     mouth_mask_size: int = 130  # % of the lip contour (100 = exactly the lips), 100-250
@@ -86,6 +91,11 @@ class AppConfig:
             if isinstance(value, list):  # only lists of strings exist (source_paths)
                 value = [v for v in value if isinstance(v, str)]
             kwargs[f.name] = value
+        if (
+            data.get("swap_model_version", 0) < 2
+            and kwargs.get("swap_model") == "inswapper_128_fp16"
+        ):
+            kwargs["swap_model"] = defaults.swap_model
         return cls(**kwargs)
 
     def gallery_paths(self) -> list[str]:

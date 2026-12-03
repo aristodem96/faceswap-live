@@ -50,6 +50,7 @@ from faceswap.core.capture import CaptureFormat
 from faceswap.core.detector import Detector
 from faceswap.core.enhancer import ENHANCERS, Enhancer, find_enhancer
 from faceswap.core.errors import CAMERA_PERMISSION_HINT, CameraError, FaceSwapError
+from faceswap.core.face_masks import Masker
 from faceswap.core.landmarks import Landmarker
 from faceswap.core.model_catalog import MANIFEST, human_size, missing_required
 from faceswap.core.model_hub import PERFORMANCE_MODES, ModelHub, find_mode
@@ -64,6 +65,7 @@ from faceswap.core.pipeline import PipelineSettings, ProcessedFrame, pipeline_se
 from faceswap.core.session import LiveSession, SessionStats
 from faceswap.core.source_faces import Embedder, SourceFace, load_source_face
 from faceswap.core.source_gallery import HOTKEY_SLOTS, SourceGallery
+from faceswap.core.swap_models import find_swap_model, offered_swap_models, resolve_swap_model
 from faceswap.core.swapper import Swapper
 from faceswap.core.system_info import ANY_APPLE_SILICON, MacInfo, Requirement, mac_info
 from faceswap.output.recorder import (
@@ -76,7 +78,7 @@ from faceswap.output.recorder import (
 )
 from faceswap.output.virtual_cam import VirtualCamError, VirtualCamSink
 from faceswap.ui.bridge import CoreBridge
-from faceswap.ui.download_dialog import confirm_download, download_models
+from faceswap.ui.download_dialog import choose_downloads, confirm_download, download_models
 from faceswap.ui.hint_delegate import HintComboBox, set_item_hint
 from faceswap.ui.overlay import format_overlay
 from faceswap.ui.source_gallery import SourceGalleryWidget
@@ -139,7 +141,18 @@ def record_icon(recording: bool, size: int = 14) -> QIcon:
 MASK_CHOICES = (
     ("oval", "Oval", "Soft oval from brows to chin (default)"),
     ("outline", "Face outline", "Follows your jaw line: ears, hair and neck stay yours"),
+    (
+        "parsing",
+        "Face shape (AI)",
+        "AI face parsing (BiSeNet) finds your skin, brows, eyes, nose and lips pixel by pixel: "
+        "hair over the forehead, ears, beard edge and neck stay yours. Runs on the Neural Engine "
+        "next to the swap.",
+    ),
 )
+AI_MASK_HINT = "AI · Neural Engine"
+# MANIFEST keys of the AI mask models (core.face_masks), offered for download when missing.
+PARSER_DOWNLOAD = "bisenet_resnet_18"
+OCCLUDER_DOWNLOAD = "xseg_1"
 
 
 class Session(Protocol):
@@ -385,14 +398,29 @@ class MainWindow(QMainWindow):
             max(self.mode_combo.findData(find_mode(config.performance_mode).id), 0)
         )
         self.mode_combo.currentIndexChanged.connect(self._on_mode_selected)
-        self.mask_combo = QComboBox()
-        for shape, label, tip in MASK_CHOICES:
-            self.mask_combo.addItem(label, shape)
-            index = self.mask_combo.count() - 1
-            self.mask_combo.setItemData(index, tip, Qt.ItemDataRole.ToolTipRole)
-        self.mask_combo.setCurrentIndex(max(self.mask_combo.findData(config.mask_shape), 0))
+        self.mask_combo = HintComboBox()
+        self.mask_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.mask_combo.setMinimumContentsLength(14)
+        self._fill_mask_combo()
         config.mask_shape = self.mask_combo.currentData()  # a removed shape → the shown default
         self.mask_combo.currentIndexChanged.connect(self._on_mask_selected)
+        self.occlusion_checkbox = QCheckBox("Hands in front")
+        self.occlusion_checkbox.setToolTip(
+            "AI occlusion mask (XSeg): hands, a cup or a microphone in front of your face stay "
+            "visible instead of being covered by the swapped face. Runs on the Neural Engine "
+            "next to the swap; costs some FPS."
+        )
+        self.occlusion_checkbox.setChecked(config.occlusion_mask and self._has(OCCLUDER_DOWNLOAD))
+        self.occlusion_checkbox.toggled.connect(self._on_occlusion_toggled)
+        self.color_checkbox = QCheckBox("Match color")
+        self.color_checkbox.setToolTip(
+            "The swapped face takes the brightness, white balance and contrast of your face in "
+            "the camera (no seam between face and neck). ~1 ms."
+        )
+        self.color_checkbox.setChecked(config.color_match)
+        self.color_checkbox.toggled.connect(self._on_color_toggled)
         self.mouth_checkbox = QCheckBox("Keep my mouth")
         self.mouth_checkbox.setToolTip(
             "Show your real mouth (lips, teeth, tongue) over the swapped face: "
@@ -466,6 +494,8 @@ class MainWindow(QMainWindow):
         source_row.addWidget(self.mode_hint)
         source_row.addWidget(QLabel("Mask:"))
         source_row.addWidget(self.mask_combo)
+        source_row.addWidget(self.occlusion_checkbox)
+        source_row.addWidget(self.color_checkbox)
 
         mouth_row = QHBoxLayout()
         mouth_row.addWidget(QLabel("Enhance:"))
@@ -510,21 +540,40 @@ class MainWindow(QMainWindow):
             self.load_sources(saved, user=False)
 
     def _offer_required_download(self) -> None:
-        """Required model files are missing: ask (file, source, size, license), download on
-        consent, then load. Declined or failed → start anyway; the usual errors explain."""
-        specs = missing_required(self.models.models_dir)
-        if (
-            specs
-            and confirm_download(
-                self, specs, "FaceSwap Live needs these models to find and swap faces:"
+        """Required model files are missing: the user ticks what to download (file, source,
+        size, license; needed ones pre-selected), then load. Declined or failed → start
+        anyway; the usual errors explain."""
+        if missing_required(self.models.models_dir):
+            self._download_chosen(
+                "FaceSwap Live needs a face detector and a face swap model. Tick the models to "
+                "download (the extras can also be added later):"
             )
-            and download_models(self, specs, self.models.models_dir)
-        ):
-            self.models.reset()
-            self.model_combo.blockSignals(True)
-            self._fill_model_combo()
-            self.model_combo.blockSignals(False)
         self._start_models_and_sources()
+
+    def download_models_dialog(self) -> None:
+        """Help → Download Models…: tick any missing models."""
+        if not self._download_chosen("Models not downloaded yet. Tick the ones you want:"):
+            return
+        self._preload_models()
+        if self._session is not None:
+            self._session.update_settings(self._pipeline_settings())
+
+    def _download_chosen(self, reason: str) -> bool:
+        """Chooser → download → refresh the menus. True when something was installed."""
+        models_dir = self.models.models_dir
+        specs = choose_downloads(self, models_dir, reason)
+        if not specs or not download_models(self, specs, models_dir):
+            return False
+        self.models.reset()  # a model that failed for a missing file may load now
+        for combo, fill in (
+            (self.model_combo, self._fill_model_combo),
+            (self.mask_combo, self._fill_mask_combo),
+            (self.enhance_combo, self._fill_enhance_combo),
+        ):
+            combo.blockSignals(True)
+            fill()
+            combo.blockSignals(False)
+        return True
 
     # ------------------------------------------------------------------ models
 
@@ -555,6 +604,10 @@ class MainWindow(QMainWindow):
             models.append(landmarker)
         if (enhancer := self._enhancer_model()) is not None:
             models.append(enhancer)
+        if (occluder := self._occluder_model()) is not None:
+            models.append(occluder)
+        if (face_parser := self._parser_model()) is not None:
+            models.append(face_parser)
         for lazy in models:
             if id(lazy) not in self._watched:
                 self._watched.add(id(lazy))
@@ -565,10 +618,18 @@ class MainWindow(QMainWindow):
                 lazy.request()
 
     def _fill_model_combo(self) -> None:
+        """Models in the models folder + downloadable ones (selecting those asks first)."""
         self.model_combo.clear()
         self.model_combo.setEnabled(True)
-        for info in self.models.available_models():
-            self.model_combo.addItem(info.label, info.id)
+        if not self.models.available_models():
+            self.model_combo.addItem("No swap model found", "")
+            self.model_combo.setEnabled(False)
+            return
+        for info in offered_swap_models(self.models.models_dir):
+            label = info.label
+            if not info.is_available(self.models.models_dir):
+                label += f"  (download {human_size(MANIFEST[info.download].size)})"
+            self.model_combo.addItem(label, info.id)
             index = self.model_combo.count() - 1
             self.model_combo.setItemData(
                 index,
@@ -577,9 +638,11 @@ class MainWindow(QMainWindow):
                 Qt.ItemDataRole.ToolTipRole,
             )
             self._hint_item(self.model_combo, index, info.requirement)
-        if self.model_combo.count() == 0:
-            self.model_combo.addItem("No swap model found", "")
-            self.model_combo.setEnabled(False)
+        # Show (and remember) the model that really runs: a missing choice falls back to an
+        # available one (e.g. the default HyperSwap on a Mac that only has inswapper).
+        self.config.swap_model = resolve_swap_model(
+            self.config.swap_model, self.models.models_dir
+        ).id
         self.model_combo.setCurrentIndex(max(self.model_combo.findData(self.config.swap_model), 0))
 
     # ------------------------------------------------------------------ enhancer
@@ -656,7 +719,17 @@ class MainWindow(QMainWindow):
     def _on_model_selected(self, combo_index: int) -> None:
         data = self.model_combo.itemData(combo_index)
         if isinstance(data, str) and data:
+            info = find_swap_model(data)
+            previous = self.config.swap_model
+            if info is not None and info.download and not self._has(info.download, info.label):
+                data = previous  # declined / failed: back to the previous model
             self.config.swap_model = data
+            if info is not None and info.download:
+                self.model_combo.blockSignals(True)  # the selection, without "(download …)"
+                self._fill_model_combo()
+                self.model_combo.blockSignals(False)
+            if data == previous:
+                return
             self._on_models_changed()
             self._update_requirement_hints()  # timings are per swap model
             self.maybe_measure_speed()
@@ -679,10 +752,71 @@ class MainWindow(QMainWindow):
 
     def _on_mask_selected(self, combo_index: int) -> None:
         data = self.mask_combo.itemData(combo_index)
-        if isinstance(data, str):
-            self.config.mask_shape = data
-            if self._session is not None:
-                self._session.update_settings(self._pipeline_settings())
+        if not isinstance(data, str):
+            return
+        if data == "parsing" and not self._has(PARSER_DOWNLOAD, "Face shape (AI)"):
+            self.mask_combo.blockSignals(True)  # declined / failed: previous shape
+            self._fill_mask_combo()
+            self.mask_combo.blockSignals(False)
+            return
+        self.config.mask_shape = data
+        self.mask_combo.blockSignals(True)  # drop a "(download …)" suffix
+        self._fill_mask_combo()
+        self.mask_combo.blockSignals(False)
+        self._mask_settings_changed()
+
+    def _fill_mask_combo(self) -> None:
+        self.mask_combo.clear()
+        for shape, label, tip in MASK_CHOICES:
+            if shape == "parsing" and not self._has(PARSER_DOWNLOAD):
+                label += f"  (download {human_size(MANIFEST[PARSER_DOWNLOAD].size)})"
+            self.mask_combo.addItem(label, shape)
+            index = self.mask_combo.count() - 1
+            self.mask_combo.setItemData(index, tip, Qt.ItemDataRole.ToolTipRole)
+            if shape == "parsing":
+                set_item_hint(self.mask_combo, index, AI_MASK_HINT, False)
+        shape = self.config.mask_shape
+        if shape == "parsing" and not self._has(PARSER_DOWNLOAD):
+            shape = MASK_CHOICES[0][0]
+        self.mask_combo.setCurrentIndex(max(self.mask_combo.findData(shape), 0))
+
+    def _on_occlusion_toggled(self, checked: bool) -> None:
+        if checked and not self._has(OCCLUDER_DOWNLOAD, "Hands in front (occlusion mask)"):
+            self.occlusion_checkbox.blockSignals(True)
+            self.occlusion_checkbox.setChecked(False)
+            self.occlusion_checkbox.blockSignals(False)
+            return
+        self.config.occlusion_mask = checked
+        self._mask_settings_changed()
+
+    def _on_color_toggled(self, checked: bool) -> None:
+        self.config.color_match = checked
+        self._mask_settings_changed()
+
+    def _mask_settings_changed(self) -> None:
+        self._update_requirement_hints()  # AI masks cost FPS
+        self._preload_models()  # an AI mask starts loading now, not on the first frame
+        if self._session is not None:
+            self._session.update_settings(self._pipeline_settings())
+
+    def _has(self, manifest_key: str, ask_as: str = "") -> bool:
+        """Is this optional model downloaded? With `ask_as`, offer the download (file, source,
+        size, license) and return whether it is there afterwards."""
+        spec = MANIFEST[manifest_key]
+        models_dir = self.models.models_dir
+        if all((models_dir / f).is_file() for f in spec.expected_files):
+            return True
+        if not ask_as or not self._offer_downloads:
+            return False
+        return confirm_download(
+            self, [spec], f"{ask_as} needs a model that is not downloaded yet:"
+        ) and download_models(self, [spec], models_dir)
+
+    def _occluder_model(self) -> LazyModel[Masker] | None:
+        return self.models.occluder() if self.config.occlusion_mask else None
+
+    def _parser_model(self) -> LazyModel[Masker] | None:
+        return self.models.face_parser() if self.config.mask_shape == "parsing" else None
 
     @staticmethod
     def _make_slider(value_range: tuple[int, int], value: int, tip: str) -> tuple[QSlider, QLabel]:
@@ -1113,6 +1247,8 @@ class MainWindow(QMainWindow):
             )
             == "CPUAndNeuralEngine",
             max_fps=find_mode(self.config.performance_mode).max_fps,
+            occluder=self._occluder_model(),
+            parser=self._parser_model(),
         )
 
     def _on_swap_toggled(self, checked: bool) -> None:
@@ -1144,7 +1280,15 @@ class MainWindow(QMainWindow):
         if timings is None:
             warn = requirement.fits(self.mac) is False
             return ("⚠ " if warn else "") + requirement.short, warn
-        fps = estimate_fps(mode_id, enhancer_id, timings)
+        c = self.config
+        fps = estimate_fps(
+            mode_id,
+            enhancer_id,
+            timings,
+            c.swap_model,
+            occlusion=c.occlusion_mask and self._occluder_model() is not None,
+            parsing=self._parser_model() is not None,
+        )
         text = f"~{fps:.0f} fps on this Mac"
         low_memory = 0 < self.mac.memory_gb < requirement.min_memory_gb
         if low_memory:
@@ -1274,6 +1418,7 @@ class MainWindow(QMainWindow):
         menu = self.menuBar().addMenu("Help")
         menu.addAction("Keyboard Shortcuts and Tips", self.show_help)
         menu.addSeparator()
+        menu.addAction("Download Models…", self.download_models_dialog)
         menu.addAction("Show Models Folder", self.open_models_dir)
         menu.addAction("Show Log Folder", self.open_log_dir)
 

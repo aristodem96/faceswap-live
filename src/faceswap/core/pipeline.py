@@ -14,6 +14,11 @@ that looked like a sliding sticker and lagged expressions, D22 → D24). Results
 capture order; a result older than one already published is dropped. Without running workers
 (direct `process()` calls in tests) the swap runs inline.
 
+AI masks (occlusion, face parsing; D48) are computed from the camera crop, not from the swap
+result, so each swap worker hands them to its own mask thread (Neural Engine) and generates the
+face on the GPU meanwhile; it waits for the mask only before the paste. One mask task per worker
+at most: nothing queues up. The swapped crop is color-matched to the camera crop when enabled.
+
 With several workers of different speed (GPU ~56 ms, Neural Engine ~120 ms per face) results
 finish out of order, so a `Presenter` publishes each frame at capture time + D, where D adapts to
 the observed processing latency (p90). Output is then in order and evenly paced (D25).
@@ -27,17 +32,21 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from typing import TypeVar
 
 import numpy as np
 from numpy.typing import NDArray
 
 from faceswap.config import AppConfig
 from faceswap.core.capture import CapturedFrame
+from faceswap.core.color_match import match_color
 from faceswap.core.detector import Detector
 from faceswap.core.enhancer import Enhancer, enhance_face
 from faceswap.core.errors import FaceSwapError
 from faceswap.core.face_finder import FaceFinder
+from faceswap.core.face_masks import Masker
 from faceswap.core.frame_slot import LatestSlot, SlotClosedError
 from faceswap.core.job_pool import LatestJobPool
 from faceswap.core.landmarks import Landmarker, face_outline, region_mask
@@ -65,6 +74,8 @@ from faceswap.core.tracker import OneEuroFilter, TrackedFace
 from faceswap.utils.fps import FpsMeter, FrameLimiter, timed
 
 logger = logging.getLogger(__name__)
+
+M = TypeVar("M")
 
 
 def mouth_size_from_percent(percent: int) -> float:
@@ -99,6 +110,10 @@ class PipelineSettings:
     enhance_parallel: bool = False
     # Performance mode "light" (D44): process at most this many frames per second; 0 = all.
     max_fps: float = 0.0
+    # AI masks (D48): occlusion on/off; the face parser is used when mask_shape == "parsing".
+    occluder: LazyModel[Masker] | None = None
+    parser: LazyModel[Masker] | None = None
+    color_match: bool = False
 
 
 NO_FACE_STATUS = "No face in view: showing the camera as is"
@@ -118,6 +133,8 @@ def pipeline_settings(
     enhancer: LazyModel[Enhancer] | None = None,
     enhance_parallel: bool = False,
     max_fps: float = 0.0,
+    occluder: LazyModel[Masker] | None = None,
+    parser: LazyModel[Masker] | None = None,
 ) -> PipelineSettings:
     """Derive which stages run from user-facing settings.
 
@@ -126,13 +143,14 @@ def pipeline_settings(
     """
     swap = config.swap_enabled and source is not None and swapper_available and detector_available
     detect = (config.show_face_boxes or swap) and detector_available
+    mask_shape = config.mask_shape if config.mask_shape in MASK_SHAPES else MASK_SHAPES[0]
     return PipelineSettings(
         detect_faces=detect,
         swap=swap,
         source=source,
         smooth_landmarks=config.smooth_landmarks,
         # Unknown/removed shapes in an old config (e.g. "square") → default oval.
-        mask_shape=config.mask_shape if config.mask_shape in MASK_SHAPES else MASK_SHAPES[0],
+        mask_shape=mask_shape,
         mouth_mask=config.mouth_mask,
         mouth_size=mouth_size_from_percent(config.mouth_mask_size),
         mouth_feather=mouth_feather_from_percent(config.mouth_mask_blur),
@@ -140,6 +158,9 @@ def pipeline_settings(
         enhance_strength=enhance_strength_from_percent(config.enhance_strength),
         enhance_parallel=enhance_parallel,
         max_fps=max_fps,
+        occluder=occluder if config.occlusion_mask else None,
+        parser=parser if mask_shape == "parsing" else None,
+        color_match=config.color_match,
     )
 
 
@@ -155,11 +176,18 @@ class ProcessedFrame:
 
 
 @dataclass(frozen=True, slots=True)
+class FaceCrop:
+    crop: Frame  # aligned camera crop (swap model's size and template)
+    matrix: Matrix  # frame → crop
+    shape: FloatArray | None  # outline mask in crop space; None = the oval
+    mouth: FloatArray | None = None  # mouth mask, cut out of the final blend mask
+
+
+@dataclass(frozen=True, slots=True)
 class SwapJob:
     frame: CapturedFrame
     faces: tuple[TrackedFace, ...]
-    # Per face: aligned crop, frame→crop matrix, blend mask in crop space (None → default ellipse).
-    crops: tuple[tuple[Frame, Matrix, FloatArray | None], ...]
+    crops: tuple[FaceCrop, ...]
     latent: FloatArray
     timings_ms: dict[str, float]
     status: str
@@ -167,14 +195,53 @@ class SwapJob:
     enhancer: Enhancer | None = None
     enhance_strength: float = 1.0
     enhance_parallel: bool = False
+    occluder: Masker | None = None  # ready models only
+    parser: Masker | None = None
+    color_match: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class EnhanceJob:
     swapped: ProcessedFrame
     job: SwapJob
-    crop_size: int  # swap crop size (for the default oval mask)
+    masks: tuple[FloatArray, ...]  # final blend mask per face (crop space)
     t_submit_ns: int  # 0 = inline (no queue)
+
+
+TimedMask = tuple[FloatArray, float]  # mask, ms
+MASK_THREADS = 2  # occlusion and parsing run side by side (on different compute units)
+
+
+def timed_mask(masker: Masker, crop: Frame) -> TimedMask:
+    t0 = time.perf_counter()
+    mask = masker.mask(crop)
+    return mask, (time.perf_counter() - t0) * 1000.0
+
+
+def trim_border(mask: FloatArray) -> FloatArray:
+    """Zero the outer 2 px (@128) of a crop mask: swap outputs have a dark 1-2 px frame."""
+    border = max(round(2 * mask.shape[0] / 128), 1)
+    out = mask.copy()
+    out[:border], out[-border:], out[:, :border], out[:, -border:] = 0, 0, 0, 0
+    return out
+
+
+def blend_mask(
+    face_crop: FaceCrop, size: int, occlusion: FloatArray | None, parsed: FloatArray | None
+) -> FloatArray:
+    """Final paste mask: shape (parsed face regions, outline or oval) ∩ visible face (occlusion),
+    minus the mouth when it is kept."""
+    if parsed is not None:
+        mask = trim_border(np.minimum(parsed, forehead_limit(size)))
+    elif face_crop.shape is not None:
+        mask = face_crop.shape
+    else:
+        mask = face_mask(size)
+    if occlusion is not None:
+        mask = np.minimum(mask, occlusion)
+    if face_crop.mouth is not None:
+        mask = cut_out(mask, face_crop.mouth)
+    return mask
 
 
 class Presenter:
@@ -264,6 +331,7 @@ class Pipeline:
         self._thread: threading.Thread | None = None
         self._pool: LatestJobPool[SwapJob] | None = None
         self._enhance_pool: LatestJobPool[EnhanceJob] | None = None
+        self._mask_threads: list[ThreadPoolExecutor] = []
         self._last_face_ns: int | None = None  # for the "No face in view" status
         self._presenter: Presenter | None = None
         self._publish_lock = threading.Lock()
@@ -310,6 +378,8 @@ class Pipeline:
             self._pool.stop(timeout_s)
         if self._enhance_pool is not None:
             self._enhance_pool.stop(timeout_s)
+        for mask_thread in self._mask_threads:
+            mask_thread.shutdown(wait=False, cancel_futures=True)
         if self._presenter is not None:
             self._presenter.stop(timeout_s)
 
@@ -346,7 +416,11 @@ class Pipeline:
             if swapper is not None:
                 latent = self._latent_for(settings.source, swapper)
                 crops = self._align(frame, faces, swapper, settings, timings)
-                enhancer, status = self._enhancer_for(settings, status)
+                notes: list[str] = []
+                enhancer = self._ready(settings.enhancer, "face enhancer", notes)
+                occluder = self._ready(settings.occluder, "occlusion mask", notes)
+                parser = self._ready(settings.parser, "face parser", notes)
+                status = status or (notes[0] if notes else "")
                 job = SwapJob(
                     frame,
                     faces,
@@ -358,14 +432,17 @@ class Pipeline:
                     enhancer,
                     settings.enhance_strength,
                     settings.enhance_parallel,
+                    occluder,
+                    parser,
+                    settings.color_match,
                 )
                 if self._pool is not None and self._pool.is_running:
                     self._pool.submit(job)
                     return None
-                swapped = self._run_job(swapper, job)  # inline (tests, scripts)
+                swapped, masks = self._run_job(swapper, job)  # inline (tests, scripts)
                 if job.enhancer is None or job.enhance_strength <= 0:
                     return swapped
-                return self._run_enhance(EnhanceJob(swapped, job, swapper.crop_size, 0))
+                return self._run_enhance(EnhanceJob(swapped, job, masks, 0))
             if (error := self._swapper.error) is not None:
                 self._report(error)
                 status = "Face swapper unavailable"
@@ -383,14 +460,52 @@ class Pipeline:
         )
 
     @staticmethod
-    def _run_job(swapper: Swapper, job: SwapJob) -> ProcessedFrame:
+    def _run_job(
+        swapper: Swapper, job: SwapJob, mask_thread: ThreadPoolExecutor | None = None
+    ) -> tuple[ProcessedFrame, tuple[FloatArray, ...]]:
+        """Swap every face; returns the frame and the blend mask used per face. AI masks run on
+        `mask_thread` while the face is generated (inline without one)."""
         timings = dict(job.timings_ms)
         timings["queue"] = (time.perf_counter_ns() - job.t_submit_ns) / 1e6
+        size = swapper.crop_size
+        maskers = (job.occluder, job.parser)
+        use_ai = any(m is not None for m in maskers)
+        # Per face: (occlusion, parsing) futures, or None when that mask is off.
+        pending: list[tuple[Future[TimedMask] | None, ...]] = []
+        if use_ai and mask_thread is not None:
+            pending = [
+                tuple(
+                    None if m is None else mask_thread.submit(timed_mask, m, fc.crop)
+                    for m in maskers
+                )
+                for fc in job.crops
+            ]
+        masks: list[FloatArray] = []
+        mask_ms = 0.0
         with timed(timings, "swap"):
             image = job.frame.image.copy()  # never modify the captured frame (Original view, M6)
-            for crop, matrix, mask in job.crops:
-                paste_back(image, swapper.generate(crop, job.latent), matrix, mask)
-        return ProcessedFrame(
+            for i, fc in enumerate(job.crops):
+                face = swapper.generate(fc.crop, job.latent)
+                ai: list[FloatArray | None] = [None, None]
+                for k, masker in enumerate(maskers):
+                    if masker is None:
+                        continue
+                    future = pending[i][k] if pending else None
+                    mask_k, ms = future.result() if future else timed_mask(masker, fc.crop)
+                    ai[k] = mask_k
+                    mask_ms = max(mask_ms, ms)  # side by side: the slower one counts
+                occlusion, parsed = ai
+                if job.color_match:
+                    region = face_mask(size)
+                    if occlusion is not None:
+                        region = np.minimum(region, occlusion)
+                    face = match_color(face, fc.crop, region)
+                mask = blend_mask(fc, size, occlusion, parsed)
+                paste_back(image, face, fc.matrix, mask)
+                masks.append(mask)
+        if use_ai:
+            timings["masks"] = mask_ms
+        result = ProcessedFrame(
             seq=job.frame.seq,
             t_capture_ns=job.frame.t_capture_ns,
             t_done_ns=time.perf_counter_ns(),
@@ -399,6 +514,7 @@ class Pipeline:
             faces=job.faces,
             status=job.status,
         )
+        return result, tuple(masks)
 
     def _align(
         self,
@@ -407,12 +523,12 @@ class Pipeline:
         swapper: Swapper,
         settings: PipelineSettings,
         timings: dict[str, float],
-    ) -> tuple[tuple[Frame, Matrix, FloatArray | None], ...]:
-        """Aligned crop, matrix and blend mask per face.
+    ) -> tuple[FaceCrop, ...]:
+        """Aligned crop, matrix, outline and mouth mask per face.
 
-        Face mask: outline from landmarks ("outline"; the oval until the landmarks model is
-        ready) or the oval. The mouth mask, when enabled, is cut out of it. None = plain oval
-        (paste_back default). Landmarks run only when the outline or the mouth needs them.
+        Outline from landmarks ("outline"; the oval until the landmarks model is ready); None =
+        oval (or the parsed regions, added by the swap worker). Landmarks run only when the
+        outline or the mouth needs them.
         """
         points: list[NDArray[np.float32] | None] = [None] * len(faces)
         if settings.mask_shape == "outline" or settings.mouth_mask:
@@ -422,10 +538,11 @@ class Pipeline:
         with timed(timings, "align"):
             for face, pts in zip(faces, points, strict=True):
                 crop, matrix = swapper.align(frame.image, face.kps)
-                mask: FloatArray | None = None
+                shape: FloatArray | None = None
+                mouth: FloatArray | None = None
                 if pts is not None and settings.mask_shape == "outline":
                     outline = region_mask(face_outline(pts), matrix, size)
-                    mask = np.minimum(outline, forehead_limit(size))  # D37
+                    shape = np.minimum(outline, forehead_limit(size))  # D37
                 if pts is not None and settings.mouth_mask:
                     mouth = mouth_mask(
                         pts,
@@ -434,8 +551,7 @@ class Pipeline:
                         size=settings.mouth_size,
                         feather=settings.mouth_feather,
                     )
-                    mask = cut_out(face_mask(size) if mask is None else mask, mouth)
-                crops.append((crop, matrix, mask))
+                crops.append(FaceCrop(crop, matrix, shape, mouth))
         return tuple(crops)
 
     def _landmarks(
@@ -473,14 +589,13 @@ class Pipeline:
         if task.t_submit_ns:
             timings["enh wait"] = (time.perf_counter_ns() - task.t_submit_ns) / 1e6
         with timed(timings, "enhance"):
-            for face, (_crop, matrix, mask) in zip(job.faces, job.crops, strict=True):
-                blend = face_mask(task.crop_size) if mask is None else mask
+            for face, fc, blend in zip(job.faces, job.crops, task.masks, strict=True):
                 enhance_face(
                     job.enhancer,
                     swapped.image,
                     face.kps,
                     blend,
-                    matrix,
+                    fc.matrix,
                     job.enhance_strength,
                 )
         return ProcessedFrame(
@@ -495,20 +610,24 @@ class Pipeline:
 
     def _make_handler(self, lazy: LazyModel[Swapper]) -> Callable[[SwapJob], None]:
         primary = self._swapper
+        # This worker's AI-mask threads (started on first use). The worker waits for its masks
+        # before taking the next job, so at most one task per mask model is pending per worker.
+        mask_thread = ThreadPoolExecutor(max_workers=MASK_THREADS, thread_name_prefix="mask")
+        self._mask_threads.append(mask_thread)
 
         def handle(job: SwapJob) -> None:
             # An extra model that is still loading (or failed) → use the primary one.
             swapper = lazy.get() or (primary.get() if primary is not None else None)
             if swapper is None:
                 return
-            swapped = self._run_job(swapper, job)
+            swapped, masks = self._run_job(swapper, job, mask_thread)
             pool = self._enhance_pool
             if job.enhancer is None or job.enhance_strength <= 0:
                 self._deliver(swapped)
             elif job.enhance_parallel and pool is not None:
-                pool.submit(EnhanceJob(swapped, job, swapper.crop_size, time.perf_counter_ns()))
+                pool.submit(EnhanceJob(swapped, job, masks, time.perf_counter_ns()))
             else:  # same compute unit: right after the swap, in this worker
-                self._deliver(self._run_enhance(EnhanceJob(swapped, job, swapper.crop_size, 0)))
+                self._deliver(self._run_enhance(EnhanceJob(swapped, job, masks, 0)))
 
         return handle
 
@@ -536,18 +655,20 @@ class Pipeline:
         if self._on_result is not None:
             self._on_result(result)
 
-    def _enhancer_for(self, settings: PipelineSettings, status: str) -> tuple[Enhancer | None, str]:
-        """The ready enhancer (or None) and the overlay status while it loads / after a failure:
-        swapping goes on without enhancement meanwhile."""
-        if settings.enhancer is None:
-            return None, status
-        enhancer = settings.enhancer.get()
-        if enhancer is not None:
-            return enhancer, status
-        if (error := settings.enhancer.error) is not None:
+    def _ready(self, lazy: LazyModel[M] | None, what: str, notes: list[str]) -> M | None:
+        """The ready optional model (enhancer, mask) or None; while it loads / after a failure
+        an overlay note is added and swapping goes on without it."""
+        if lazy is None:
+            return None
+        model = lazy.get()
+        if model is not None:
+            return model
+        if (error := lazy.error) is not None:
             self._report(error)
-            return None, status or "Face enhancer unavailable"
-        return None, status or "Loading face enhancer…"
+            notes.append(f"{what.capitalize()} unavailable")
+        else:
+            notes.append(f"Loading {what}…")
+        return None
 
     def _no_face_for(self, faces: tuple[TrackedFace, ...], t_ns: int) -> bool:
         """True once no face was seen for NO_FACE_DELAY_S (short detection gaps don't flash)."""

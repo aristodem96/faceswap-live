@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 CHUNK = 1 << 20
 INSWAPPER_FP32 = "inswapper_128.onnx"
 INSWAPPER_FP16 = "inswapper_128_fp16.onnx"
+HYPERSWAP = "hyperswap_1a_256.onnx"
 
 Progress = Callable[[int, int], None]  # (bytes done, bytes total)
 
@@ -48,6 +49,10 @@ class ModelSpec:
     expected_files: tuple[str, ...]  # relative to models/ — used to detect "already installed"
     license: str
     description: str = ""
+    # For the download chooser (D49): a readable name, and what it is good for / costs.
+    title: str = ""
+    advice: str = ""
+    recommended: bool = False
 
     @property
     def filename(self) -> str:
@@ -56,6 +61,7 @@ class ModelSpec:
 
 _FF = "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0"
 _IF = "https://github.com/deepinsight/insightface/releases/download/model-zoo"
+_FF_ASSETS = "https://github.com/facefusion/facefusion-assets/releases/download"
 
 MANIFEST: dict[str, ModelSpec] = {
     spec.name: spec
@@ -70,6 +76,10 @@ MANIFEST: dict[str, ModelSpec] = {
             expected_files=("buffalo_l/det_10g.onnx", "buffalo_l/w600k_r50.onnx"),
             license="InsightFace model zoo: non-commercial research use only",
             description="Face detection, landmarks and recognition (required)",
+            title="Face detector (insightface buffalo_l)",
+            advice="Always needed: finds faces, their landmarks and the identity of the "
+            "photo face.",
+            recommended=True,
         ),
         ModelSpec(
             name="inswapper_128",
@@ -80,7 +90,10 @@ MANIFEST: dict[str, ModelSpec] = {
             kind="file",
             expected_files=(INSWAPPER_FP32,),
             license="InsightFace inswapper: non-commercial research use only",
-            description="Face swap model (required); the faster FP16 copy is built locally",
+            description="Face swap model, 128 px (optional); the faster FP16 copy is built locally",
+            title="inswapper 128",
+            advice="Older 128 px swap model: softer picture, a bit slower than HyperSwap. "
+            "Only if HyperSwap does not suit your face.",
         ),
         # Face enhancers (M7), ONNX exports hosted by FaceFusion. Chosen by the user 2026-12-03.
         ModelSpec(
@@ -93,6 +106,9 @@ MANIFEST: dict[str, ModelSpec] = {
             expected_files=("gpen_bfr_256.onnx",),
             license="GPEN (Alibaba): academic / non-commercial use only",
             description="Face enhancer, 256 px (optional)",
+            title="GPEN 256 enhancer",
+            advice="Sharper eyes, teeth and skin after the swap, about 40% fewer FPS. Fine "
+            "on M Pro / Max; with HyperSwap usually not needed.",
         ),
         ModelSpec(
             name="gfpgan_1.4",
@@ -104,6 +120,83 @@ MANIFEST: dict[str, ModelSpec] = {
             expected_files=("gfpgan_1.4.onnx",),
             license="GFPGAN (Tencent ARC): Apache-2.0; StyleGAN2 parts under the NVIDIA license",
             description="Face enhancer, 512 px (optional)",
+            title="GFPGAN 1.4 enhancer",
+            advice="Strongest enhancer but very slow (~5 fps on an M3 Pro): for recordings, "
+            "not for calls.",
+        ),
+        # M13 (D48), chosen by the user 2026-12-03: sharper swap model and two mask models.
+        ModelSpec(
+            name="hyperswap_1a_256",
+            url=f"{_FF_ASSETS}/models-3.3.0/hyperswap_1a_256.onnx",
+            size=402_742_682,
+            # Pinned on first download 2026-12-03; CRC32 matched FaceFusion's .hash file.
+            sha256="c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add",
+            kind="file",
+            expected_files=("hyperswap_1a_256.onnx",),
+            license="FaceFusion HyperSwap: ResearchRAIL (non-commercial research use only)",
+            description="Face swap model, 256 px: sharper than inswapper (optional)",
+            title="HyperSwap 1a (swap model)",
+            advice="Best choice: the sharpest picture (256 px) and the fastest swap. The default.",
+            recommended=True,
+        ),
+        ModelSpec(
+            name="hyperswap_1b_256",
+            url=f"{_FF_ASSETS}/models-3.3.0/hyperswap_1b_256.onnx",
+            size=402_742_682,
+            # Pinned on first download 2026-12-03; CRC32 36312901 matched FaceFusion's .hash.
+            sha256="5124031789c42f71b9558fb71954ef7aedb6da7ed9fac79293e23c61a792a73e",
+            kind="file",
+            expected_files=("hyperswap_1b_256.onnx",),
+            license="FaceFusion HyperSwap: ResearchRAIL (non-commercial research use only)",
+            description="Face swap model, 256 px: HyperSwap 1a's architecture, other training "
+            "(optional)",
+            title="HyperSwap 1b (swap model)",
+            advice="Same model as 1a with other training: your face can look a bit "
+            "different. Only to compare with 1a.",
+        ),
+        ModelSpec(
+            name="hyperswap_1c_256",
+            url=f"{_FF_ASSETS}/models-3.3.0/hyperswap_1c_256.onnx",
+            size=402_742_682,
+            # Pinned on first download 2026-12-03; CRC32 83c5ce36 matched FaceFusion's .hash.
+            sha256="5528c2d76fe9986c99d829278987ef9f3a630cb606db7628d02b57b330f406a5",
+            kind="file",
+            expected_files=("hyperswap_1c_256.onnx",),
+            license="FaceFusion HyperSwap: ResearchRAIL (non-commercial research use only)",
+            description="Face swap model, 256 px: HyperSwap 1a's architecture, other training "
+            "(optional)",
+            title="HyperSwap 1c (swap model)",
+            advice="Same model as 1a with other training: your face can look a bit "
+            "different. Only to compare with 1a and 1b.",
+        ),
+        ModelSpec(
+            name="xseg_1",
+            url=f"{_FF_ASSETS}/models-3.1.0/xseg_1.onnx",
+            size=70_324_286,
+            # Pinned on first download 2026-12-03; CRC32 matched FaceFusion's .hash file.
+            sha256="c4d1498b8a03b5fe2a3a5d2ef2a0402ab03bd51edaf5b2d8d5fb764702a97dd3",
+            kind="file",
+            expected_files=("xseg_1.onnx",),
+            license="XSeg (DeepFaceLab, FaceFusion export): GPL-3.0",
+            description="Occlusion mask: hands and objects stay in front of the face (optional)",
+            title="Hands in front (occlusion mask)",
+            advice="A hand, cup or microphone in front of your face stays visible. Almost "
+            "free (runs on the GPU next to the swap).",
+            recommended=True,
+        ),
+        ModelSpec(
+            name="bisenet_resnet_18",
+            url=f"{_FF_ASSETS}/models-3.1.0/bisenet_resnet_18.onnx",
+            size=53_205_356,
+            # Pinned on first download 2026-12-03; CRC32 matched FaceFusion's .hash file.
+            sha256="2218b6183c26ca5c83303232d682a536c670c13ea9695f716c777d1f244eefe9",
+            kind="file",
+            expected_files=("bisenet_resnet_18.onnx",),
+            license="BiSeNet face parsing (FaceFusion export): MIT",
+            description="Face parsing mask: follows the real face outline (optional)",
+            title="Face shape (AI mask)",
+            advice="The swap follows your real face outline: hair over the forehead, ears "
+            "and beard edge stay yours. About 1-3 fps less.",
         ),
     ]
 }
@@ -117,14 +210,76 @@ def is_installed(spec: ModelSpec, models_dir: Path) -> bool:
     return all((models_dir / f).is_file() for f in spec.expected_files)
 
 
+REQUIRED_SPEC = "buffalo_l"  # detection, landmarks, recognition
+# Downloads that give a swap model (installing inswapper_128 also builds the FP16 copy).
+SWAP_SPECS = ("hyperswap_1a_256", "hyperswap_1b_256", "hyperswap_1c_256", "inswapper_128")
+DEFAULT_SWAP_SPEC = "hyperswap_1a_256"
+SWAP_FILES = (
+    INSWAPPER_FP16,
+    INSWAPPER_FP32,
+    HYPERSWAP,
+    "hyperswap_1b_256.onnx",
+    "hyperswap_1c_256.onnx",
+)
+
+
+def has_swap_model(models_dir: Path) -> bool:
+    return any((models_dir / f).is_file() for f in SWAP_FILES)
+
+
 def missing_required(models_dir: Path) -> list[ModelSpec]:
-    """Models the app cannot work without. The swapper counts as present in FP16 or FP32."""
+    """Models the app cannot work without: buffalo_l and one swap model (any of inswapper FP16 /
+    FP32 / HyperSwap). Without any, the default HyperSwap is offered (D48; smaller than inswapper).
+    """
     missing = []
-    if not is_installed(MANIFEST["buffalo_l"], models_dir):
-        missing.append(MANIFEST["buffalo_l"])
-    if not ((models_dir / INSWAPPER_FP16).is_file() or (models_dir / INSWAPPER_FP32).is_file()):
-        missing.append(MANIFEST["inswapper_128"])
+    if not is_installed(MANIFEST[REQUIRED_SPEC], models_dir):
+        missing.append(MANIFEST[REQUIRED_SPEC])
+    if not has_swap_model(models_dir):
+        missing.append(MANIFEST[DEFAULT_SWAP_SPEC])
     return missing
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadChoice:
+    """One not-yet-installed model in the download chooser (ui.download_dialog)."""
+
+    spec: ModelSpec
+    group: str  # "required" | "swap" | "optional"
+    checked: bool  # pre-selected
+    locked: bool  # can't be unticked (the app needs it)
+
+
+def download_choices(models_dir: Path) -> list[DownloadChoice]:
+    """Every model that is not installed, grouped; pre-selected = what the app needs to run
+    (buffalo_l, and HyperSwap 1a when there is no swap model). Optional extras start unticked."""
+    need_swap = not has_swap_model(models_dir)
+    choices = []
+    for spec in MANIFEST.values():
+        if is_installed(spec, models_dir):
+            continue
+        if spec.name == REQUIRED_SPEC:
+            choices.append(DownloadChoice(spec, "required", True, True))
+        elif spec.name in SWAP_SPECS:
+            checked = need_swap and spec.name == DEFAULT_SWAP_SPEC
+            choices.append(DownloadChoice(spec, "swap", checked, False))
+        else:
+            choices.append(DownloadChoice(spec, "optional", False, False))
+    order = {"required": 0, "swap": 1, "optional": 2}
+
+    def rank(c: DownloadChoice) -> tuple[int, int]:  # swap models: best first
+        return order[c.group], SWAP_SPECS.index(c.spec.name) if c.group == "swap" else 0
+
+    return sorted(choices, key=rank)
+
+
+def selection_problem(models_dir: Path, selected: Iterable[str]) -> str:
+    """Why the app would not work with this selection ("" = fine)."""
+    names = set(selected)
+    if not is_installed(MANIFEST[REQUIRED_SPEC], models_dir) and REQUIRED_SPEC not in names:
+        return "buffalo_l is needed to find faces."
+    if not has_swap_model(models_dir) and not names & set(SWAP_SPECS):
+        return "Pick at least one face swap model."
+    return ""
 
 
 def ssl_context() -> ssl.SSLContext:

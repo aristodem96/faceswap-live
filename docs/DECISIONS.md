@@ -503,3 +503,61 @@ Since July 2026 WhatsApp Web (web.whatsapp.com) has voice/video calls in the bro
 accepts the `32BGRA` OBS Virtual Camera. User test: FaceSwap Live → OBS Virtual Camera →
 WhatsApp Web in Chrome works. Documented in README and the in-app tips; no code change. Revisit
 the extension only if a paid membership becomes acceptable.
+
+### D48. HyperSwap 256, AI masks (occlusion, face parsing), color match (2026-12-03)
+User asked for a better swap on the same hardware (comparison with FaceFusion / Deep-Live-Cam /
+DeepFaceLive) and picked all four improvements; downloads confirmed (file, source, size, license).
+Models from facefusion-assets, SHA256 pinned on first download, CRC32 matched FaceFusion's .hash:
+`hyperswap_1a_256.onnx` (403 MB, ResearchRAIL non-commercial), `xseg_1.onnx` (70 MB, GPL-3.0),
+`bisenet_resnet_18.onnx` (53 MB, MIT). All optional: offered in the UI with "(download N MB)",
+downloaded only after the user confirms. Pre/post-processing taken from FaceFusion's source.
+- **HyperSwap 1a 256** (`HyperSwapSwapper`): same ArcFace template as inswapper (FaceFusion's
+  `arcface_128` = ours shifted +8 @128) at 256 px, RGB in [-1, 1], source = normalized ArcFace
+  embedding (no emap). Its own `mask` output is unused (our masks follow the camera face). M3 Pro
+  generate(): GPU 41 ms (inswapper FP16 54), ANE 61 ms (120), CPU 187 ms. Full pipeline: Low
+  latency 18.8 fps (inswapper 16.8), Smooth 28.3 fps (23.1); sharper eyes/teeth/skin. Identity
+  similarity on the sample photo ~0.6-0.7 (inswapper ~0.65-0.7). **Default** (user's call): first
+  in the menu, the first-start download on a new Mac is buffalo_l + HyperSwap (691 MB instead of
+  843 MB with inswapper); any swap model satisfies `missing_required`, inswapper is an optional
+  download (installing it still builds the FP16 copy). Configs saved before keep a deliberate
+  choice: `swap_model_version` < 2 with inswapper FP16 (then the only real option) moves to
+  HyperSwap once. A selected but missing model falls back to an available one, and the menu and
+  config show the one that really runs.
+- **HyperSwap 1b and 1c** added on the user's request: FaceFusion's code describes 1a/1b/1c
+  identically (same architecture, size, fp16, license); third-party guides contradict each other
+  and FaceFusion publishes no ranking, so it is an optional menu item to compare live. Same
+  403 MB, SHA256 pinned (CRC32 36312901 matched). On the sample photo (5 target faces) identity
+  similarity 1b 0.62 vs 1a 0.60, same speed. 1a stays the default (FaceFusion's default too).
+  1c: same size, SHA256 pinned (CRC32 83c5ce36 matched), same adapter and speed.
+- **Occlusion mask** (XSeg, "Hands in front"): face ∩ visible face. **Face shape (AI)** (BiSeNet
+  regions skin, brows, eyes, glasses, nose, mouth, lips): a third mask shape, capped by the
+  forehead ellipse (D37) and the crop border; the oval until it is loaded. The mouth mask is cut
+  out after both. Masks are computed from the camera crop, so each swap worker runs them on its
+  own mask threads (2, one per model) while the GPU generates the face, and waits only before the
+  paste: at most one task per mask model and worker, nothing queues.
+- Placement measured (M3 Pro, HyperSwap, Low latency / Smooth): XSeg on the ANE 15.1 fps, on the
+  GPU 18.5 / 27.1 (nearly free; the ANE also runs the detector) → GPU. BiSeNet on the ANE 15.8 /
+  18.2; on the GPU CoreML aborts the process while compiling it (MPSGraph assertion in
+  `optimizeOriginalModule`, macOS 27) → ANE only, `lazy_face_parser` refuses the GPU. Both
+  masks 13.1 / 18.7 (side by side; one after the other on the ANE it was 7.5). Both ONNX files
+  have a dynamic batch dim; `add_free_dimension_override_by_name(…, 1)` makes CoreML ~1.5x faster
+  (XSeg ANE 64 → 42 ms), same as a static copy of the file.
+- **Color match** (Reinhard transfer in LAB, swapped crop → camera crop, inner face, std ratio
+  clamped to 0.6-1.6): ~1 ms, no FPS cost.
+- Speed hints: each swap model carries its M3 Pro reference times (`ref_gpu_ms`, `ref_ane_ms`,
+  `ref_extra_ms` = per-frame paste work, larger at 256 px); the Mac's speed is measured / reference
+  of the same model (with HyperSwap's 61 ms the ANE would otherwise look 2x faster). Mask costs:
+  occlusion x0.92, parsing ≤ 0.9 x 1000 / 55 ms of ANE (shared with GPEN), both x0.8 more.
+
+### D49. Pick the models to download with checkboxes, with advice (2026-12-03)
+User: the first start downloaded everything required without a choice; let the user tick what to
+download and explain which model is better for what. `ModelChooser` (ui.download_dialog) lists
+every missing model grouped Required / Face swap model (at least one) / Optional extras, each with
+a title, size, advice (what it is for, FPS cost), file, license and source; ★ marks the
+recommended set (face detector + HyperSwap 1a + Hands in front, ~760 MB) and "Tick recommended"
+selects it. Pre-ticked: only what the app needs to run (buffalo_l, locked; HyperSwap 1a when no
+swap model exists). Download is disabled while the selection would leave the app without a
+detector or a swap model. Used on the first start and from Help → Download Models…; selecting a
+missing model in a menu still asks for that one file. Logic (`download_choices`,
+`selection_problem`) lives in core.model_catalog and is unit-tested. The CLI
+(`scripts/download_models.py`) now fetches only the ★ models by default; `all` for everything.

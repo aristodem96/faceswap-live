@@ -108,6 +108,16 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] `FaceSwap Live.app` + `.dmg` via PyInstaller, models downloaded on first start (D46)
 - [x] Logs to ~/Library/Logs, Help menu: models / log folders, app icon
 
+## M13 — Swap quality
+- [x] HyperSwap 256 swap model, faster and sharper than inswapper; the default (D48)
+- [x] HyperSwap 1b and 1c as optional models to compare (D48)
+- [x] "Hands in front" occlusion mask (XSeg on the GPU) (D48)
+- [x] "Face shape (AI)" mask from face parsing (BiSeNet on the Neural Engine) (D48)
+- [x] "Match color": swapped face takes the camera face's colors (D48)
+- [x] Speed hints per swap model and for the AI masks (D48)
+- [x] Download chooser: tick models, advice per model, ★ recommended set (D49)
+- [x] Visual check by the user (live camera)
+
 ## Known issues
 - `opencv-python` (full) is used, not headless: insightface 2.1 depends on it (D9).
 - Environment baseline (2026-12-03): Python 3.11.8, numpy 2.4.6, opencv 5.1.0, onnxruntime 1.32.0,

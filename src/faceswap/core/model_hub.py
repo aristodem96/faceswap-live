@@ -38,6 +38,13 @@ from faceswap.core.enhancer import (
     find_enhancer,
     lazy_face_enhancer,
 )
+from faceswap.core.face_masks import (
+    OCCLUDER_FILE,
+    PARSER_FILE,
+    Masker,
+    lazy_face_parser,
+    lazy_occluder,
+)
 from faceswap.core.landmarks import Landmarker, lazy_face_landmarker
 from faceswap.core.models import LazyModel
 from faceswap.core.source_faces import Embedder, lazy_face_embedder
@@ -142,6 +149,8 @@ class ModelHub:
         self._landmarkers: dict[str, LazyModel[Landmarker]] = {}
         self._swappers: dict[tuple[str, str], LazyModel[Swapper]] = {}
         self._enhancers: dict[tuple[str, str], LazyModel[Enhancer]] = {}
+        self._occluder: LazyModel[Masker] | None = None
+        self._parser: LazyModel[Masker] | None = None
         self._fixed_embedder = embedder
         self.embedder = embedder or lazy_face_embedder(models_dir)
 
@@ -152,6 +161,7 @@ class ModelHub:
         self._landmarkers.clear()
         self._swappers.clear()
         self._enhancers.clear()
+        self._occluder = self._parser = None
         self.embedder = self._fixed_embedder or lazy_face_embedder(self.models_dir)
 
     def available_models(self) -> list[SwapModelInfo]:
@@ -235,3 +245,20 @@ class ModelHub:
                 self.models_dir, enhancer_id, compute_units=units
             )
         return self._enhancers[key]
+
+    # AI masks (D48): one instance each, shared by all swap workers: XSeg on the GPU, BiSeNet on
+    # the Neural Engine (it must not use the GPU). None while the file is missing.
+
+    def occluder(self) -> LazyModel[Masker] | None:
+        if not (self.models_dir / OCCLUDER_FILE).is_file():
+            return None
+        if self._occluder is None:
+            self._occluder = lazy_occluder(self.models_dir)
+        return self._occluder
+
+    def face_parser(self) -> LazyModel[Masker] | None:
+        if not (self.models_dir / PARSER_FILE).is_file():
+            return None
+        if self._parser is None:
+            self._parser = lazy_face_parser(self.models_dir)
+        return self._parser

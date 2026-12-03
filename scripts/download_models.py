@@ -4,9 +4,10 @@ Never runs implicitly: shows what will be downloaded (name, URL, size, license) 
 confirmation unless --yes is given. The app offers the same download in a dialog (D32).
 
 Usage:
-    uv run python scripts/download_models.py            # all missing models, asks first
+    uv run python scripts/download_models.py            # missing ★ recommended models, asks first
     uv run python scripts/download_models.py buffalo_l  # only selected models
-    uv run python scripts/download_models.py --list     # show manifest and local status
+    uv run python scripts/download_models.py all        # every missing model
+    uv run python scripts/download_models.py --list     # all models, advice and local status
 """
 
 from __future__ import annotations
@@ -27,22 +28,31 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
     parser.add_argument(
-        "models", nargs="*", help=f"models to fetch (default: all): {', '.join(MANIFEST)}"
+        "models",
+        nargs="*",
+        help=f"models to fetch (default: the ★ recommended ones; 'all'): {', '.join(MANIFEST)}",
     )
     parser.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     parser.add_argument("--list", action="store_true", help="show manifest and local status")
     args = parser.parse_args()
 
-    unknown = [m for m in args.models if m not in MANIFEST]
+    unknown = [m for m in args.models if m not in MANIFEST and m != "all"]
     if unknown:
         parser.error(f"unknown model(s): {', '.join(unknown)}")
-    selected = [MANIFEST[m] for m in (args.models or MANIFEST)]
+    if "all" in args.models:
+        selected = list(MANIFEST.values())
+    elif args.models:
+        selected = [MANIFEST[m] for m in args.models]
+    else:
+        selected = [s for s in MANIFEST.values() if s.recommended]
 
     if args.list:
         for spec in MANIFEST.values():
             state = "installed" if is_installed(spec, MODELS_DIR) else "missing"
-            print(f"{spec.name:<14} {state:<10} {human_size(spec.size):>8}  {spec.url}")
-            print(f"{'':<14} {spec.description}; {spec.license}")
+            star = "★" if spec.recommended else " "
+            print(f"{star} {spec.name:<18} {state:<10} {human_size(spec.size):>8}  {spec.title}")
+            print(f"  {'':<18} {spec.advice}")
+            print(f"  {'':<18} {spec.license}; {spec.url}")
         return 0
 
     todo = [s for s in selected if not is_installed(s, MODELS_DIR)]

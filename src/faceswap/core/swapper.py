@@ -8,7 +8,8 @@ A swap is three steps; only `generate` is model-heavy:
 
 Each model has its own crop size, alignment template, input normalization and source
 representation (`source_latent`), so all of that lives in the adapter; the pipeline, masks and
-paste-back only see crops + matrices. Implemented: inswapper_128 (`InswapperSwapper`).
+paste-back only see crops + matrices. Implemented: inswapper_128 (`InswapperSwapper`) and
+FaceFusion's HyperSwap 1a 256 (`HyperSwapSwapper`, D48).
 
 We don't use insightface's `INSwapper.get()`: it recomputes the source latent per call and pastes
 back with several full-frame (1280x720) warps/erosions/blurs. Here the latent is computed once per
@@ -38,6 +39,8 @@ INSWAPPER_FILE = "inswapper_128.onnx"
 INSWAPPER_FP16_FILE = "inswapper_128_fp16.onnx"  # built locally by scripts/convert_fp16.py
 EMAP_INITIALIZER = "buff2fs"  # unused-in-graph initializer: ArcFace embedding → swap latent
 CROP_SIZE = 128
+HYPERSWAP_FILE = "hyperswap_1a_256.onnx"
+HYPERSWAP_SIZE = 256
 # Measured (D18, D20): MLProgram on GPU — FP32 66 ms, FP16 56 ms (same quality); NeuralNetwork
 # 91 ms; Neural Engine 120 ms (FP16) / 298 ms (FP32); CPU EP 732 ms.
 COREML_OPTIONS = {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}
@@ -102,9 +105,10 @@ def forehead_limit(size: int) -> FloatArray:
 
 
 # oval: face_mask (default, D34); outline: 106-landmark face contour (D26) capped by
-# forehead_limit (D37). The M3 square mask was removed: its soft edge always runs across the ears
+# forehead_limit (D37); parsing: BiSeNet face regions (core.face_masks, D48), the oval until that
+# model is ready. The M3 square mask was removed: its soft edge always runs across the ears
 # (half-transparent ears), see DECISIONS D28.
-MASK_SHAPES = ("oval", "outline")
+MASK_SHAPES = ("oval", "outline", "parsing")
 
 
 def crop_roi(
@@ -225,4 +229,62 @@ class InswapperSwapper:
         pred = self._session.run(None, {self._target_name: blob, self._source_name: latent})[0]
         # (1, 3, 128, 128) RGB [0, 1] → (128, 128, 3) BGR uint8
         face = np.clip(pred[0].transpose(1, 2, 0)[..., ::-1] * 255.0 + 0.5, 0, 255)
+        return np.ascontiguousarray(face, dtype=np.uint8)
+
+
+def _create_session(model_path: Path, providers: list[Provider] | None) -> Any:
+    import onnxruntime as ort
+
+    options = ort.SessionOptions()
+    options.log_severity_level = 3
+    if providers is None:
+        providers = [("CoreMLExecutionProvider", COREML_OPTIONS), "CPUExecutionProvider"]
+    return ort.InferenceSession(str(model_path), options, providers=providers)
+
+
+class HyperSwapSwapper:
+    """FaceFusion HyperSwap 1a (D48): 256x256 crop with the same ArcFace template as inswapper
+    (shifted +8 px @128, scaled x2), RGB input in [-1, 1], source = the normalized ArcFace
+    embedding as is (no emap). Outputs the swapped face in [-1, 1] plus its own face mask (unused:
+    the app's masks follow the camera face). M3 Pro: 41 ms on the GPU, 61 ms on the ANE."""
+
+    crop_size = HYPERSWAP_SIZE
+
+    def __init__(self, model_path: Path, *, providers: list[Provider] | None = None) -> None:
+        require_files(model_path.parent, [model_path.name])
+        t0 = time.perf_counter()
+        try:
+            self._session = _create_session(model_path, providers)
+        except Exception as exc:
+            raise ModelLoadError(
+                f"Cannot initialize face swapper from {model_path}: {exc}"
+            ) from exc
+        names = {i.name for i in self._session.get_inputs()}
+        if names != {"source", "target"}:
+            raise ModelLoadError(f"{model_path.name}: unexpected inputs {sorted(names)}")
+        self._output_name = self._session.get_outputs()[0].name
+        self.name = model_path.name
+        self.providers: list[str] = list(self._session.get_providers())
+        logger.info(
+            "Face swapper %s ready in %.1fs, providers=%s",
+            self.name,
+            time.perf_counter() - t0,
+            self.providers,
+        )
+
+    def align(self, frame: Frame, kps: FloatArray) -> tuple[Frame, Matrix]:
+        return align_face(frame, kps, HYPERSWAP_SIZE)
+
+    def source_latent(self, embedding: FloatArray) -> FloatArray:
+        latent = embedding.reshape(1, -1).astype(np.float32)
+        return np.asarray(latent / np.linalg.norm(latent), dtype=np.float32)
+
+    def generate(self, aligned: Frame, latent: FloatArray) -> Frame:
+        """Aligned 256x256 BGR crop → swapped 256x256 BGR crop. Thread-safe (ORT run())."""
+        # blobFromImage: (x - 127.5) / 127.5 = (x / 255 - 0.5) / 0.5
+        blob = cv2.dnn.blobFromImage(
+            aligned, 1.0 / 127.5, (HYPERSWAP_SIZE, HYPERSWAP_SIZE), (127.5,) * 3, swapRB=True
+        )
+        pred = self._session.run([self._output_name], {"source": latent, "target": blob})[0]
+        face = np.clip(pred[0].transpose(1, 2, 0)[..., ::-1] * 127.5 + 128.0, 0, 255)
         return np.ascontiguousarray(face, dtype=np.uint8)

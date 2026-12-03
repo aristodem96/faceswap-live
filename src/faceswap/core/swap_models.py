@@ -1,9 +1,10 @@
 """Registry of face-swap models selectable in the UI (DECISIONS D24).
 
-Each entry knows its files and how to build its `Swapper` adapter. A model is offered only when
-its files are present in the models dir — nothing is downloaded from here. Adding a model =
-writing an adapter (see `core.swapper.InswapperSwapper`) + one entry below + its download entry
-in scripts/download_models.py (with user confirmation, file/URL/size/license first).
+Each entry knows its files and how to build its `Swapper` adapter. A model runs only when its
+file is in the models dir; entries with a `download` (core.model_catalog.MANIFEST key) are listed
+in the UI anyway and downloaded after the user confirms (file, source, size, license). Adding a
+model = writing an adapter (see `core.swapper.InswapperSwapper`) + one entry below + its
+download entry in core.model_catalog.MANIFEST (SHA256-pinned).
 """
 
 from __future__ import annotations
@@ -16,8 +17,10 @@ from pathlib import Path
 from faceswap.core.models import LazyModel
 from faceswap.core.swapper import (
     COREML_OPTIONS,
+    HYPERSWAP_FILE,
     INSWAPPER_FILE,
     INSWAPPER_FP16_FILE,
+    HyperSwapSwapper,
     InswapperSwapper,
     Provider,
     Swapper,
@@ -38,6 +41,13 @@ class SwapModelInfo:
     license: str
     factory: SwapperFactory
     requirement: Requirement = ANY_APPLE_SILICON
+    download: str = ""  # MANIFEST key: offered for download when the file is missing
+    # M3 Pro calibration for the speed hints (core.perf_probe, D45/D48): median generate() ms on
+    # the GPU and the Neural Engine, and the rest of the per-frame GPU path (align, paste-back,
+    # its size grows with the crop) from scripts/benchmark.py: 1000 / fps - gpu.
+    ref_gpu_ms: float = 54.0
+    ref_ane_ms: float = 120.0
+    ref_extra_ms: float = 4.3
 
     def is_available(self, models_dir: Path) -> bool:
         return (models_dir / self.file).is_file()
@@ -45,13 +55,58 @@ class SwapModelInfo:
 
 SWAP_MODELS: tuple[SwapModelInfo, ...] = (
     SwapModelInfo(
+        id="hyperswap_1a_256",
+        label="HyperSwap 256 (1a)",
+        file=HYPERSWAP_FILE,
+        description="FaceFusion HyperSwap 1a: 256 px output (2x inswapper), sharper eyes, teeth "
+        "and skin. ~41 ms/face on the GPU of an M3 Pro (faster than inswapper).",
+        license="ResearchRAIL: non-commercial research use only (FaceFusion)",
+        factory=lambda path, providers: HyperSwapSwapper(path, providers=providers),
+        requirement=Requirement(TIER_BASE, 8, "M1+ · 8 GB · 256 px, sharper"),
+        download="hyperswap_1a_256",
+        ref_gpu_ms=40.7,
+        ref_ane_ms=60.8,
+        ref_extra_ms=12.5,
+    ),
+    SwapModelInfo(
+        id="hyperswap_1b_256",
+        label="HyperSwap 256 (1b)",
+        file="hyperswap_1b_256.onnx",
+        description="FaceFusion HyperSwap 1b: same architecture and speed as 1a (the default), "
+        "other training, so the same face can look different. FaceFusion publishes no ranking: "
+        "compare live.",
+        license="ResearchRAIL: non-commercial research use only (FaceFusion)",
+        factory=lambda path, providers: HyperSwapSwapper(path, providers=providers),
+        requirement=Requirement(TIER_BASE, 8, "M1+ · 8 GB · 256 px, sharper"),
+        download="hyperswap_1b_256",
+        ref_gpu_ms=40.7,
+        ref_ane_ms=60.8,
+        ref_extra_ms=12.5,
+    ),
+    SwapModelInfo(
+        id="hyperswap_1c_256",
+        label="HyperSwap 256 (1c)",
+        file="hyperswap_1c_256.onnx",
+        description="FaceFusion HyperSwap 1c: same architecture and speed as 1a (the default), "
+        "other training, so the same face can look different. FaceFusion publishes no ranking: "
+        "compare live.",
+        license="ResearchRAIL: non-commercial research use only (FaceFusion)",
+        factory=lambda path, providers: HyperSwapSwapper(path, providers=providers),
+        requirement=Requirement(TIER_BASE, 8, "M1+ · 8 GB · 256 px, sharper"),
+        download="hyperswap_1c_256",
+        ref_gpu_ms=40.7,
+        ref_ane_ms=60.8,
+        ref_extra_ms=12.5,
+    ),
+    SwapModelInfo(
         id="inswapper_128_fp16",
         label="inswapper 128 (FP16)",
         file=INSWAPPER_FP16_FILE,
-        description="insightface inswapper, FP16 (built by scripts/convert_fp16.py). "
-        "~56 ms/face on GPU, same quality as FP32.",
+        description="insightface inswapper, FP16 (built locally from the FP32 download). "
+        "128 px; ~56 ms/face on GPU, same quality as FP32.",
         license="non-commercial research only (insightface)",
         factory=lambda path, providers: InswapperSwapper(path, providers=providers),
+        download="inswapper_128",  # installing it also builds this FP16 copy
     ),
     SwapModelInfo(
         id="inswapper_128",
@@ -61,13 +116,21 @@ SWAP_MODELS: tuple[SwapModelInfo, ...] = (
         license="non-commercial research only (insightface)",
         factory=lambda path, providers: InswapperSwapper(path, providers=providers),
         requirement=Requirement(TIER_BASE, 8, "M1+ · 8 GB · slower than FP16"),
+        ref_gpu_ms=66.0,
+        ref_ane_ms=298.0,
     ),
 )
+# HyperSwap: sharper and faster than inswapper (D48); the first-start download on a new Mac.
 DEFAULT_SWAP_MODEL = SWAP_MODELS[0].id
 
 
 def available_swap_models(models_dir: Path) -> list[SwapModelInfo]:
     return [info for info in SWAP_MODELS if info.is_available(models_dir)]
+
+
+def offered_swap_models(models_dir: Path) -> list[SwapModelInfo]:
+    """What the model menu lists: models present + the downloadable ones that are missing."""
+    return [info for info in SWAP_MODELS if info.is_available(models_dir) or info.download]
 
 
 def find_swap_model(model_id: str) -> SwapModelInfo | None:

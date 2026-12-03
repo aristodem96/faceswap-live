@@ -496,3 +496,113 @@ def test_no_face_status_after_a_short_delay() -> None:
     pipeline.settings = PipelineSettings(detect_faces=True, swap=False, source=make_source())
     detector.empty = True
     assert all(at(seq, seq * 0.1) == "" for seq in range(50, 70))  # only while swapping
+
+
+class HalfMasker:
+    """Occlusion-style mask: only the right half of the crop is 'visible face'."""
+
+    name = "half"
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.threads: set[str] = set()
+
+    def mask(self, crop: Any) -> Any:
+        self.calls += 1
+        self.threads.add(threading.current_thread().name)
+        mask = np.zeros(crop.shape[:2], np.float32)
+        mask[:, crop.shape[1] // 2 :] = 1.0
+        return mask
+
+
+def run_masked(**settings: Any) -> ProcessedFrame:
+    pipeline = Pipeline(
+        LatestSlot(),
+        LatestSlot(),
+        detector=ready(FakeDetector()),
+        swapper=ready(FakeSwapper()),
+        settings=PipelineSettings(detect_faces=True, swap=True, source=make_source(), **settings),
+    )
+    image = np.zeros((480, 640, 3), np.uint8)  # face box 160..480 x 120..360 (FakeDetector)
+    result = pipeline.process(CapturedFrame(seq=1, t_capture_ns=0, image=image))
+    assert result is not None
+    return result
+
+
+def test_occlusion_mask_keeps_the_covered_part_of_the_face() -> None:
+    occluder = HalfMasker()
+    result = run_masked(occluder=ready(occluder))
+    left, right = (int(120 + 240 * 0.6), 260), (int(120 + 240 * 0.6), 380)
+    assert occluder.calls == 1 and "masks" in result.timings_ms
+    assert result.image[left].max() == 0  # "hand" in front: camera pixels stay
+    assert result.image[right].min() == 255  # visible face: swapped
+    plain = run_masked()
+    assert plain.image[left].min() == 255 and "masks" not in plain.timings_ms
+
+
+def test_parsing_mask_replaces_the_shape_and_mouth_is_still_cut() -> None:
+    from faceswap.core.pipeline import FaceCrop, blend_mask
+    from faceswap.core.swapper import face_mask
+
+    size = 128
+    crop = np.zeros((size, size, 3), np.uint8)
+    parsed = np.ones((size, size), np.float32)
+    mouth = np.zeros((size, size), np.float32)
+    mouth[90:100, 54:74] = 1.0
+    fc = FaceCrop(crop, np.eye(2, 3), shape=None, mouth=mouth)
+    mask = blend_mask(fc, size, None, parsed)
+    assert mask[30, 20] > face_mask(size)[30, 20]  # wider than the oval (forehead corner)
+    assert mask[0, 64] == 0.0 and mask[95, 64] == 0.0  # border trimmed, mouth cut out
+    occlusion = np.zeros((size, size), np.float32)
+    assert blend_mask(fc, size, occlusion, parsed).max() == 0.0  # occlusion wins
+
+
+def test_color_match_recolors_the_swapped_face() -> None:
+    result = run_masked(color_match=True)  # white swap output on a black camera face
+    cheek = (int(120 + 240 * 0.6), 260)
+    assert result.image[cheek].max() < 30
+    assert run_masked().image[cheek].min() == 255
+
+
+def test_swap_goes_on_while_a_mask_model_loads() -> None:
+    gate = threading.Event()
+    loading: LazyModel[Any] = LazyModel("occ", lambda: gate.wait(5) or HalfMasker())
+    loading.get()
+    result = run_masked(occluder=loading)
+    assert result.status == "Loading occlusion mask…" and int(result.image.max()) == 255
+    gate.set()
+
+
+def test_mask_settings_from_config() -> None:
+    occ, par = ready(HalfMasker()), ready(HalfMasker())
+    settings = pipeline_settings(AppConfig(), make_source(), occluder=occ, parser=par)
+    assert settings.occluder is None and settings.parser is None and not settings.color_match
+    config = AppConfig(occlusion_mask=True, mask_shape="parsing", color_match=True)
+    settings = pipeline_settings(config, make_source(), occluder=occ, parser=par)
+    assert settings.occluder is occ and settings.parser is par and settings.color_match
+
+
+def test_workers_compute_masks_on_their_own_thread() -> None:
+    occluder = HalfMasker()
+    results: list[ProcessedFrame] = []
+    inp: LatestSlot[CapturedFrame] = LatestSlot()
+    pipeline = Pipeline(
+        inp,
+        LatestSlot(),
+        results.append,
+        detector=ready(FakeDetector()),
+        swapper=ready(FakeSwapper()),
+        settings=PipelineSettings(
+            detect_faces=True, swap=True, source=make_source(), occluder=ready(occluder)
+        ),
+    )
+    pipeline.start()
+    try:
+        for seq in range(1, 8):
+            inp.put(CapturedFrame(seq, seq * 10_000_000, frame().image))
+            time.sleep(0.01)
+        assert wait_until(lambda: len(results) >= 3)
+    finally:
+        pipeline.stop()
+    assert all("masks" in r.timings_ms for r in results)
+    assert occluder.threads and all(name.startswith("mask") for name in occluder.threads)

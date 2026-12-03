@@ -800,8 +800,9 @@ def test_measured_speed_replaces_rough_hints(qapp: QApplication) -> None:
         assert window.mode_hint.text().endswith("fps on this Mac")
         assert "Measured on this Mac" in window.mode_hint.toolTip()
 
-        # Realistic numbers: GFPGAN is slow here, GPEN fine.
-        window._on_perf_measured(window.config.swap_model, 54.0, 120.0)
+        # Realistic numbers (inswapper FP16): GFPGAN is slow here, GPEN fine.
+        window.config.swap_model = "inswapper_128_fp16"
+        window._on_perf_measured("inswapper_128_fp16", 54.0, 120.0)
         from faceswap.ui.hint_delegate import HINT_ROLE, HINT_WARN_ROLE
 
         combo = window.enhance_combo
@@ -830,3 +831,82 @@ def test_starting_the_camera_cancels_the_measurement(qapp: QApplication) -> None
         window.stop_session()
     finally:
         window.close()
+
+
+def test_ai_mask_options_offer_download_when_missing(qapp: QApplication, tmp_path: Any) -> None:
+    config = AppConfig(models_dir=str(tmp_path), occlusion_mask=True, mask_shape="parsing")
+    window = make_window(FakeCamera(), config=config)
+    parsing = window.mask_combo.findData("parsing")
+    assert "download" in window.mask_combo.itemText(parsing)
+    assert window.mask_combo.currentData() == "oval"  # the saved AI shape is not there yet
+    assert not window.occlusion_checkbox.isChecked()
+    window.occlusion_checkbox.setChecked(True)  # fakes: no download offered → stays off
+    assert not window.occlusion_checkbox.isChecked() and window._occluder_model() is None
+    window.close()
+
+
+def test_ai_mask_and_color_options_update_settings(qapp: QApplication, tmp_path: Any) -> None:
+    from faceswap.core.face_masks import OCCLUDER_FILE, PARSER_FILE
+
+    (tmp_path / OCCLUDER_FILE).write_bytes(b"x")
+    (tmp_path / PARSER_FILE).write_bytes(b"x")
+    window = make_window(FakeCamera(), config=AppConfig(models_dir=str(tmp_path)))
+    window.mask_combo.setCurrentIndex(window.mask_combo.findData("parsing"))
+    window.occlusion_checkbox.setChecked(True)
+    window.color_checkbox.setChecked(True)
+    assert window.config.mask_shape == "parsing" and window.config.occlusion_mask
+    assert window.config.color_match
+    settings = window._pipeline_settings()
+    assert settings.parser is not None and settings.occluder is not None and settings.color_match
+    window.color_checkbox.setChecked(False)
+    window.occlusion_checkbox.setChecked(False)
+    settings = window._pipeline_settings()
+    assert settings.occluder is None and not settings.color_match
+    window.close()
+
+
+def test_model_chooser_downloads_only_ticked_models(qapp: QApplication, tmp_path: Any) -> None:
+    from faceswap.core.model_catalog import download_choices
+    from faceswap.ui.download_dialog import ModelChooser
+
+    dialog = ModelChooser(None, download_choices(tmp_path), tmp_path, "Pick models")
+    names = [s.name for s in dialog.selected()]
+    assert names == ["buffalo_l", "hyperswap_1a_256"]
+    assert not dialog.boxes["buffalo_l"].isEnabled()  # required: can't be unticked
+    assert dialog.download_button.isEnabled() and "691 MB" in dialog.download_button.text()
+
+    dialog.boxes["hyperswap_1a_256"].setChecked(False)  # no swap model left
+    assert not dialog.download_button.isEnabled() and dialog.problem.text()
+    dialog.boxes["inswapper_128"].setChecked(True)
+    assert dialog.download_button.isEnabled()
+
+    dialog.tick_recommended()
+    names = [s.name for s in dialog.selected()]
+    assert {"hyperswap_1a_256", "xseg_1", "inswapper_128"} <= set(names)
+    assert "gfpgan_1.4" not in names
+    dialog.close()
+
+
+def test_help_download_refreshes_menus(
+    qapp: QApplication, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import faceswap.ui.main_window as mw
+    from faceswap.core.model_catalog import MANIFEST
+
+    window = make_window(FakeCamera(), config=AppConfig(models_dir=str(tmp_path)))
+    parsing = window.mask_combo.findData("parsing")
+    assert "download" in window.mask_combo.itemText(parsing)
+
+    def fake_download(_p: Any, specs: Any, models_dir: Any) -> bool:
+        for spec in specs:
+            (models_dir / spec.filename).write_bytes(b"x")
+        return True
+
+    monkeypatch.setattr(mw, "choose_downloads", lambda *_a: [MANIFEST["bisenet_resnet_18"]])
+    monkeypatch.setattr(mw, "download_models", fake_download)
+    monkeypatch.setattr(mw.QMessageBox, "warning", lambda *a, **k: None)
+    window.download_models_dialog()
+    assert "download" not in window.mask_combo.itemText(window.mask_combo.findData("parsing"))
+    monkeypatch.setattr(mw, "choose_downloads", lambda *_a: None)  # "Not now"
+    window.download_models_dialog()
+    window.close()

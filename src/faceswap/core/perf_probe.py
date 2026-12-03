@@ -15,6 +15,20 @@ measured (scripts/benchmark.py and live):
 | Light                                     | min(Low latency, 15)               | 15.0 fps  |
 
 Enhancer costs are scaled from the M3 Pro by the measured swap time on the same compute unit.
+
+Per swap model (core.swap_models, D48) the M3 Pro reference times differ: HyperSwap is 41 ms on
+the GPU and 61 ms on the ANE but pastes a 256 px crop (+12.5 ms per frame). The Mac's speed is
+measured / reference of the SAME model, the formulas use that model's reference times:
+
+| M3 Pro, measured (fps)      | inswapper    | HyperSwap   | model                         |
+|-----------------------------|--------------|-------------|-------------------------------|
+| Low latency                 | 16.8         | 18.8        | 1000 / (gpu + extra)          |
+| Smooth                      | 23.1         | 28.3        | 0.9 x (GPU rate + ANE rate)   |
+| + occlusion (XSeg, GPU)     | 14.9 / 19.3  | 18.5 / 27.1 | x 0.92                        |
+| + face parsing (ANE)        | 16.8         | 15.8 / 18.2 | ≤ 0.9 x 1000 / (55 ms on ANE) |
+| + both masks                | 13.7         | 13.1 / 18.7 | x 0.8 more                    |
+
+(a / b = Low latency / Smooth.) The ANE work of GPEN and of face parsing adds up.
 """
 
 from __future__ import annotations
@@ -29,17 +43,19 @@ import numpy as np
 
 from faceswap.core.enhancer import find_enhancer
 from faceswap.core.model_hub import find_mode
+from faceswap.core.swap_models import DEFAULT_SWAP_MODEL, find_swap_model
 from faceswap.core.swapper import Swapper
 
 logger = logging.getLogger(__name__)
 
-REF_GPU_SWAP_MS = 54.0  # M3 Pro, inswapper FP16
-REF_ANE_SWAP_MS = 120.0
-OVERHEAD = 1.08  # detect hand-off, align, paste-back around the GPU swap
+OVERHEAD = 1.08  # GFPGAN: hand-off around the enhancer on the GPU
 PARALLEL_EFFICIENCY = 0.9  # two compute units never add up fully
 DETECT_ON_GPU_MS = 3.0  # Smooth / GPEN move the detector onto the GPU
 CAMERA_FPS = 30.0
 SLOW_FPS = 10.0  # below this a hint turns amber
+OCCLUSION_FACTOR = 0.92  # XSeg on the GPU next to the swap
+PARSING_ANE_MS = 55.0  # BiSeNet + its share of the ANE next to the detector, M3 Pro
+BOTH_MASKS_FACTOR = 0.8
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,25 +84,46 @@ def time_generate(
     return statistics.median(samples)
 
 
-def estimate_fps(mode_id: str, enhancer_id: str, timings: SwapTimings) -> float:
-    """Expected output FPS on this Mac for a mode + enhancer ("off" = none)."""
+def estimate_fps(
+    mode_id: str,
+    enhancer_id: str,
+    timings: SwapTimings,
+    model_id: str = DEFAULT_SWAP_MODEL,
+    *,
+    occlusion: bool = False,
+    parsing: bool = False,
+) -> float:
+    """Expected output FPS on this Mac for a swap model + mode + enhancer ("off" = none) + masks;
+    `timings` were measured with that swap model."""
+    ref = find_swap_model(model_id) or find_swap_model(DEFAULT_SWAP_MODEL)
+    assert ref is not None
     gpu = timings.gpu_ms
     ane = timings.ane_ms
-    ane_scale = ane / REF_ANE_SWAP_MS if ane > 0 else gpu / REF_GPU_SWAP_MS
+    gpu_scale = gpu / ref.ref_gpu_ms
+    ane_scale = ane / ref.ref_ane_ms if ane > 0 else gpu_scale
+    extra = ref.ref_extra_ms * gpu_scale
     mode = find_mode(mode_id)
     info = find_enhancer(enhancer_id)
+    ane_load_ms = PARSING_ANE_MS * ane_scale if parsing else 0.0  # per output frame
     if info is None:
         if mode.id == "smooth" and ane > 0:
-            fps = PARALLEL_EFFICIENCY * (1000.0 / (gpu + DETECT_ON_GPU_MS) + 1000.0 / ane)
+            fps = PARALLEL_EFFICIENCY * (
+                1000.0 / (gpu + DETECT_ON_GPU_MS + extra) + 1000.0 / (ane + extra)
+            )
         else:
-            fps = 1000.0 / (gpu * OVERHEAD)
+            fps = 1000.0 / (gpu + extra)
     elif info.neural_engine:  # GPEN: its own stage on the ANE, detector on the GPU
-        enhance_ms = info.ref_ms * ane_scale
-        gpu_path = 1000.0 / ((gpu + DETECT_ON_GPU_MS) * OVERHEAD)
-        fps = min(gpu_path, PARALLEL_EFFICIENCY * 1000.0 / enhance_ms)
+        ane_load_ms += info.ref_ms * ane_scale
+        fps = 1000.0 / (gpu + DETECT_ON_GPU_MS + extra)
     else:  # GFPGAN: right after the swap on the GPU
-        enhance_ms = info.ref_ms * gpu / REF_GPU_SWAP_MS
-        fps = 1000.0 / ((gpu + enhance_ms) * OVERHEAD)
+        enhance_ms = info.ref_ms * gpu_scale
+        fps = 1000.0 / (gpu + enhance_ms * OVERHEAD + extra)
+    if occlusion:
+        fps *= OCCLUSION_FACTOR
+    if ane_load_ms > 0:
+        fps = min(fps, PARALLEL_EFFICIENCY * 1000.0 / ane_load_ms)
+    if occlusion and parsing:
+        fps *= BOTH_MASKS_FACTOR
     fps = min(fps, CAMERA_FPS)
     if mode.max_fps > 0:
         fps = min(fps, mode.max_fps)

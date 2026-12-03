@@ -77,3 +77,33 @@ def test_light_mode_is_low_latency_with_a_cap() -> None:
     light, low = find_mode("light"), find_mode("low_latency")
     assert light.max_fps == 15.0 and low.max_fps == 0.0
     assert (light.detector_device, light.swap_units) == (low.detector_device, low.swap_units)
+
+
+def test_mask_models_only_when_their_file_exists(tmp_path: Path) -> None:
+    from faceswap.core.face_masks import OCCLUDER_FILE, PARSER_FILE
+
+    h = hub(tmp_path)
+    assert h.occluder() is None and h.face_parser() is None
+    (tmp_path / OCCLUDER_FILE).write_bytes(b"x")
+    (tmp_path / PARSER_FILE).write_bytes(b"x")
+    occluder, face_parser = h.occluder(), h.face_parser()
+    assert occluder is not None and face_parser is not None
+    assert h.occluder() is occluder and h.face_parser() is face_parser  # cached
+    assert occluder.state == "idle"  # nothing loads until requested
+    h.reset()
+    assert h.occluder() is not occluder
+
+
+def test_hyperswap_is_offered_for_download_but_not_available(tmp_path: Path) -> None:
+    from faceswap.core.model_catalog import MANIFEST
+    from faceswap.core.swap_models import offered_swap_models
+
+    (tmp_path / "inswapper_128_fp16.onnx").write_bytes(b"x")
+    assert [m.id for m in available_swap_models(tmp_path)] == ["inswapper_128_fp16"]
+    offered = {m.id: m for m in offered_swap_models(tmp_path)}
+    assert "hyperswap_1a_256" in offered and "inswapper_128" not in offered
+    assert offered["hyperswap_1b_256"].download in MANIFEST
+    assert offered["hyperswap_1c_256"].download in MANIFEST
+    assert offered["hyperswap_1a_256"].download in MANIFEST
+    # Selected but missing → the available model runs instead.
+    assert resolve_swap_model("hyperswap_1a_256", tmp_path).id == "inswapper_128_fp16"

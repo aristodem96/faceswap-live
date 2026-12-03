@@ -10,8 +10,8 @@ file with microphone sound.
 - Do not use this software to impersonate, deceive, harass or defraud anyone. Tell the people you
   talk to when you are using a swapped face.
 - The models are released for **non-commercial research use only** (insightface `buffalo_l`,
-  `inswapper_128`, GPEN); GFPGAN is Apache-2.0 with NVIDIA-licensed parts. Check each license
-  before use. This repository does not contain any models.
+  `inswapper_128`, GPEN, HyperSwap); GFPGAN is Apache-2.0 with NVIDIA-licensed parts, XSeg is
+  GPL-3.0, BiSeNet MIT. Check each license before use. This repository does not contain any models.
 
 ## Requirements
 - macOS 13+ on Apple Silicon (developed and measured on an M3 Pro). Intel Macs and
@@ -34,7 +34,8 @@ file with microphone sound.
    - in Terminal: `xattr -dr com.apple.quarantine "/Applications/FaceSwap Live.app"`.
    (Right-click → Open no longer bypasses this since macOS 15.)
 4. Allow the **camera** (and the **microphone** for recordings) when macOS asks.
-5. The app offers to download the models (~850 MB, once). To skip it, copy
+5. The app lists the models with checkboxes and advice: needed ones are ticked (~690 MB),
+   ★ marks the recommended set, extras can be added later (Help → Download Models…). To skip it, copy
    `~/Library/Application Support/FaceSwapLive/models` from a Mac that already has them
    (Help → Show Models Folder).
 6. For calls: install OBS Studio on that Mac as well (see Virtual camera below).
@@ -51,16 +52,25 @@ uv run python scripts/check_env.py         # checks that onnxruntime has the Cor
 ```
 
 ### Models
-On first start the app lists the missing models (file, source, size, license) and downloads them
-**only after you click Download**. Every file is verified by SHA256. The same from a terminal:
-`uv run python scripts/download_models.py`.
+On first start the app lists the missing models with checkboxes (file, source, size, license,
+what each is good for; ★ = recommended) and downloads **only the ticked ones after you click
+Download**. More later: Help → Download Models…. Every file is verified by SHA256. From a
+terminal: `uv run python scripts/download_models.py` (★ models; `all` or names for others).
 
 | Model | Size | Needed for |
 |---|---|---|
 | insightface `buffalo_l` | 289 MB | face detection, landmarks, recognition (required) |
-| `inswapper_128` | 554 MB | the face swap (required; a faster FP16 copy is built locally) |
+| HyperSwap 1a 256 | 403 MB | the face swap (default; 256 px, sharper and faster than inswapper) |
+| HyperSwap 1b 256 | 403 MB | optional: same model, other training; compare it live with 1a |
+| HyperSwap 1c 256 | 403 MB | optional: same model, other training; compare it live with 1a |
+| `inswapper_128` | 554 MB | optional older swap model (a faster FP16 copy is built locally) |
 | GPEN-BFR-256 | 76 MB | optional face enhancer, offered when you pick it |
 | GFPGAN 1.4 | 340 MB | optional, stronger and slower enhancer |
+| XSeg | 70 MB | optional "Hands in front" occlusion mask |
+| BiSeNet ResNet-18 | 53 MB | optional "Face shape (AI)" mask |
+
+Optional models are offered with "(download N MB)" in their menu and downloaded only after you
+confirm.
 
 Models are stored in `models/` (not committed to git).
 
@@ -81,7 +91,10 @@ uv run python -m faceswap
 | Mode: **Low latency** | ~17 fps, ~90 ms delay: lips stay in sync with your voice. Use for calls. |
 | Mode: **Smooth** | ~21 fps, ~175-270 ms delay: smoother picture, lips lag in calls. |
 | Mode: **Light** | Low latency capped at a steady 15 fps: cooler, for MacBook Air / base chips (default there). |
-| Mask: **Oval** / Face outline | Oval is the safest; the outline follows your jaw line. |
+| Model: **HyperSwap 256** (default) | Sharper face (256 px instead of 128) and ~2 fps faster than inswapper; Smooth ~28 fps on an M3 Pro. |
+| Mask: **Oval** / Face outline / **Face shape (AI)** | Oval is the safest; the outline follows your jaw line; Face shape (AI) finds your skin, eyes, nose and lips pixel by pixel (hair over the forehead, ears and beard edge stay yours), −1-3 fps. |
+| **Hands in front** | A hand, cup or microphone in front of your face stays visible instead of being painted over (~0-2 fps). |
+| **Match color** | The swapped face takes your camera face's brightness and white balance: no seam at the neck. Free. |
 | **Keep my mouth** | Shows your real mouth: natural speech and teeth. |
 | **Enhance** | Re-renders the face sharper. GPEN ≈ −40 % FPS, GFPGAN ≈ −70 %. Best for recordings. |
 | **Overlay** / Show faces | Debug info and face boxes in the preview only (never in the output). |

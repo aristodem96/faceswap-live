@@ -9,6 +9,7 @@ Usage:
     uv run python scripts/benchmark.py [--seconds 20] [--camera N] [--source PHOTO]
         [--ane-worker] [--detector ane|gpu|cpu]
         [--enhancer gpen_bfr_256|gfpgan_1.4 [--enhancer-on gpu|ane]]
+        [--model hyperswap_1a_256] [--occlusion] [--parsing] [--color-match]
 """
 
 from __future__ import annotations
@@ -27,12 +28,13 @@ import numpy as np
 
 from faceswap.core.detector import lazy_face_detector
 from faceswap.core.enhancer import ENHANCERS, lazy_face_enhancer
+from faceswap.core.face_masks import lazy_face_parser, lazy_occluder
 from faceswap.core.landmarks import lazy_face_landmarker
 from faceswap.core.models import default_models_dir
 from faceswap.core.pipeline import PipelineSettings, ProcessedFrame
 from faceswap.core.session import LiveSession
 from faceswap.core.source_faces import lazy_face_embedder, load_source_face, read_image
-from faceswap.core.swap_models import lazy_face_swapper
+from faceswap.core.swap_models import DEFAULT_SWAP_MODEL, SWAP_MODELS, lazy_face_swapper
 
 WIDTH, HEIGHT, FPS = 1280, 720, 30.0
 FACE_PX = 260  # face size on the synthetic canvas (≈ webcam at arm's length)
@@ -121,16 +123,32 @@ def main() -> int:
     parser.add_argument("--enhancer-on", choices=["gpu", "ane"], default="gpu")
     parser.add_argument("--strength", type=float, default=0.7, help="enhancer blend 0..1")
     parser.add_argument("--max-fps", type=float, default=0.0, help="cap (Light mode: 15)")
+    parser.add_argument("--model", choices=[m.id for m in SWAP_MODELS], default=DEFAULT_SWAP_MODEL)
+    parser.add_argument("--occlusion", action="store_true", help="XSeg occlusion mask")
+    parser.add_argument("--occlusion-on", choices=["ane", "gpu", "cpu"], default="gpu")
+    parser.add_argument("--parsing", action="store_true", help="BiSeNet face-parsing mask (ANE)")
+    parser.add_argument("--color-match", action="store_true", help="LAB color transfer")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
     models = default_models_dir()
     detector = lazy_face_detector(models, device=args.detector)
     landmarker = lazy_face_landmarker(models, device=args.detector)
-    swapper = lazy_face_swapper(models)
+    swapper = lazy_face_swapper(models, model_id=args.model)
     extra = (
-        [lazy_face_swapper(models, compute_units="CPUAndNeuralEngine")] if args.ane_worker else []
+        [lazy_face_swapper(models, model_id=args.model, compute_units="CPUAndNeuralEngine")]
+        if args.ane_worker
+        else []
     )
+    units_of = {"ane": "CPUAndNeuralEngine", "gpu": "CPUAndGPU", "cpu": "CPUOnly"}
+    occluder = (
+        lazy_occluder(models, compute_units=units_of[args.occlusion_on]) if args.occlusion else None
+    )
+    face_parser = lazy_face_parser(models) if args.parsing else None
+    for mask_model in (occluder, face_parser):
+        if mask_model is not None and mask_model.wait() is None:
+            print(f"{mask_model.name}: {mask_model.error}", file=sys.stderr)
+            return 1
     embedder = lazy_face_embedder(models)
     units = "CPUAndNeuralEngine" if args.enhancer_on == "ane" else "CPUAndGPU"
     enhancer = (
@@ -192,6 +210,10 @@ def main() -> int:
             enhance_parallel=args.enhancer_on == "ane",
             enhance_strength=args.strength,
             max_fps=args.max_fps,
+            mask_shape="parsing" if args.parsing else "oval",
+            occluder=occluder,
+            parser=face_parser,
+            color_match=args.color_match,
         ),
     )
     session.start()
@@ -225,7 +247,19 @@ def main() -> int:
 
     workers = "GPU+ANE" if extra else "GPU"
     enh = f", enhancer {args.enhancer} on {args.enhancer_on}" if args.enhancer else ""
-    print(f"\n{label}, {elapsed:.1f}s, swap workers {workers}, detector {args.detector}{enh}")
+    extras = [
+        n
+        for n, on in (
+            ("occlusion", args.occlusion),
+            ("parsing", args.parsing),
+            ("color", args.color_match),
+        )
+        if on
+    ]
+    print(
+        f"\n{label}, {elapsed:.1f}s, {args.model}, swap workers {workers}, "
+        f"detector {args.detector}{enh}" + (f", masks: {'+'.join(extras)}" if extras else "")
+    )
     print(f"  output fps      {len(done) / elapsed:6.1f}   (dropped {dropped} input frames)")
     print(f"  frames w/ face  {with_face / len(done):6.0%}")
     print(f"  not swapped     {dropped_jobs:6d}   detected frames (workers busy), stale {stale}")
