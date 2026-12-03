@@ -1,0 +1,78 @@
+"""Single source of truth for user settings, persisted as JSON between runs."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import tempfile
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Any, Self
+
+logger = logging.getLogger(__name__)
+
+APP_DIR_NAME = "FaceSwapLive"
+
+
+def default_config_path() -> Path:
+    """`~/Library/Application Support/FaceSwapLive/config.json` (see DECISIONS D6)."""
+    return Path.home() / "Library" / "Application Support" / APP_DIR_NAME / "config.json"
+
+
+@dataclass
+class AppConfig:
+    """All user-tunable settings. New fields must have defaults (old JSON files stay loadable)."""
+
+    camera_index: int = 0
+    capture_width: int = 1280
+    capture_height: int = 720
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Self:
+        """Build from a dict: unknown keys are ignored, missing keys get defaults,
+        values of the wrong type are replaced by the default."""
+        defaults = cls()
+        kwargs: dict[str, Any] = {}
+        for f in fields(cls):
+            if f.name not in data:
+                continue
+            value = data[f.name]
+            default_value = getattr(defaults, f.name)
+            # bool is a subclass of int: don't accept True for an int field and vice versa.
+            if type(value) is not type(default_value):
+                logger.warning("Config key %r has invalid value %r; using default", f.name, value)
+                continue
+            kwargs[f.name] = value
+        return cls(**kwargs)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def load(cls, path: Path) -> Self:
+        """Load from JSON; a missing or corrupt file yields defaults (never raises)."""
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return cls()
+        except (OSError, ValueError) as exc:
+            logger.warning("Cannot read config %s (%s); using defaults", path, exc)
+            return cls()
+        if not isinstance(data, dict):
+            logger.warning("Config %s is not a JSON object; using defaults", path)
+            return cls()
+        return cls.from_dict(data)
+
+    def save(self, path: Path) -> None:
+        """Atomic write: a crash mid-write never leaves a truncated config."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".config-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(self.to_dict(), fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            os.replace(tmp_name, path)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise

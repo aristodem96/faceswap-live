@@ -82,8 +82,9 @@ Threads: **capture** → latest-frame slot → **processing** → result slot �
 - Qt widgets must only be touched from the main thread; core threads talk to UI via a Qt signal bridge.
 - Virtual camera needs OBS Studio installed and its virtual camera started once (system extension
   approved). If missing → clear message, app keeps working.
-- insightface `FaceAnalysis` auto-downloads `buffalo_l` if absent — always check files exist in
-  `models/` first and raise `ModelNotFoundError` instead of letting it download.
+- insightface **2.1** (API differs from 0.7.x tutorials — read the installed code, see D10).
+  `FaceAnalysis` auto-downloads `buffalo_l` unless `name` is an existing directory: check files in
+  `models/` first, pass the directory path, raise `ModelNotFoundError` instead of downloading.
 
 ## Hard rules
 - **Never download models (or any large file) without explicit user confirmation.** First state:

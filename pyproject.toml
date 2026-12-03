@@ -1,0 +1,64 @@
+[project]
+name = "faceswap-live"
+version = "0.1.0"
+description = "Real-time webcam face swap for macOS on Apple Silicon"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "insightface>=2.1",
+    "numpy>=2.4.6",
+    "onnxruntime>=1.32.0",
+    "pyside6>=6.12.1",
+    "pyvirtualcam>=0.15.0",
+]
+
+[project.scripts]
+faceswap-live = "faceswap.app:main"
+
+[build-system]
+requires = ["uv_build>=0.12.19,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "faceswap"
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["faceswap"]
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+packages = ["faceswap"]
+strict = true
+warn_unreachable = true
+
+[[tool.mypy.overrides]]
+# Third-party libs without type stubs.
+module = ["cv2.*", "insightface.*", "onnxruntime.*", "pyvirtualcam.*"]
+ignore_missing_imports = true
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "models: needs ONNX models in models/ (skipped if absent)",
+    "camera: needs a physical camera (skipped by default)",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]

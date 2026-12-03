@@ -34,3 +34,28 @@ the project (simpler, but easy to commit by accident).
 
 ### D8. Repo files in English, chat in Ukrainian (2026-12-03)
 — Per project rules: code/comments/commits in English; docs follow the same rule for consistency.
+
+### D9. `opencv-python` instead of `opencv-python-headless` (2026-12-03)
+— insightface 2.1 hard-depends on `opencv-python`; installing both puts two copies into the same
+`cv2` package (known conflict). On macOS the full wheel uses Cocoa for highgui, not a bundled Qt, so
+it doesn't clash with PySide6. We never call `cv2.imshow`. — Alternative: uv dependency override to
+swap in headless (fragile, fights the upstream metadata).
+
+### D10. insightface 2.1 (not 0.7.x) — notes for M2/M3 (2026-12-03)
+uv resolved insightface 2.1 (prebuilt, no local compile). Differences found by reading the installed code:
+- `FaceAnalysis(name=..., root=..., allowed_modules=..., providers=...)`: if `name` is an existing
+  directory it is used directly and `ensure_available()` (auto-download) is **not** called → pass
+  `models/buffalo_l` as a path (implements D5).
+- Default providers: `insightface.model_zoo.get_default_providers()` → CoreML + CPU fallback.
+  With CoreML first, FaceAnalysis uses a fixed (static) detector input size, because dynamic SCRFD
+  shapes are unsafe on CoreML.
+- New: model-package manifests, signed `MODEL.LICENSE` verification, liveness addons, a CoreML cache.
+  No license file → public non-commercial terms.
+- `INSwapper.get(img, target_face, source_face, paste_back=True)` and `emap` are unchanged.
+- CoreML computes in reduced precision: on a test conv model the max relative diff vs CPU is ~5e-4
+  (FP16-level). Check visual quality of the swap on CoreML vs CPU in M4.
+
+### D11. mypy in strict mode for `src/` (2026-12-03)
+— Cheap to keep from day one, catches threading/Optional bugs early. Third-party libs without stubs
+(cv2, insightface, onnxruntime, pyvirtualcam) are `ignore_missing_imports`. Scripts/tests are not
+type-checked strictly.

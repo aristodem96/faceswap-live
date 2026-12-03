@@ -6,11 +6,11 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 ## M0 — Project scaffolding & environment
 - [x] Claude Code structure: `CLAUDE.md`, `.claude/` (settings, hook, commands, agents)
 - [x] `docs/` (PLAN, ARCHITECTURE, DECISIONS), `.gitignore`, `README.md`, git init
-- [ ] `pyproject.toml` (Python `>=3.11,<3.12`, src layout, ruff/mypy/pytest config), `.python-version`
-- [ ] `uv sync` with runtime deps (PySide6, opencv-python, numpy, insightface, onnxruntime, pyvirtualcam) and dev group (ruff, mypy, pytest)
-- [ ] Package skeleton `src/faceswap/` (`__init__`, `__main__`, `app.py`, `config.py` stub) + smoke test
-- [ ] `scripts/check_env.py`: Python version, arch (arm64), package versions, onnxruntime providers include `CoreMLExecutionProvider`
-- [ ] `/check` passes
+- [x] `pyproject.toml` (Python `>=3.11,<3.12`, src layout, ruff/mypy/pytest config), `.python-version`
+- [x] `uv sync` with runtime deps (PySide6, opencv-python, numpy, insightface, onnxruntime, pyvirtualcam) and dev group (ruff, mypy, pytest)
+- [x] Package skeleton `src/faceswap/` (`__init__`, `__main__`, `app.py`, `config.py` with JSON load/save) + tests
+- [x] `scripts/check_env.py`: Python version, arch (arm64), package versions, AVFoundation backend, CoreML provider runs a test model
+- [x] `/check` passes (ruff, mypy strict, pytest)
 
 ## M1 — Live camera window
 - [ ] `core/frame_slot.py`: thread-safe latest-frame slot (overwrite, seq id, wait for new) + tests
@@ -44,6 +44,7 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [ ] Detect every N frames + tracking/kps smoothing between detections
 - [ ] ROI-only paste-back, buffer reuse, minimize color conversions/copies
 - [ ] Compare CoreML options vs CPU EP per model; pick best
+- [ ] Check CoreML reduced precision (FP16) doesn't visibly degrade swap quality vs CPU (see D10)
 - [ ] Reach ≥25 FPS (document numbers in DECISIONS)
 
 ## M5 — Mouth mask
@@ -78,4 +79,6 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [ ] README: install, models, permissions, usage, troubleshooting, license/consent
 
 ## Known issues
-- _none yet_
+- `opencv-python` (full) is used, not headless: insightface 2.1 depends on it (D9).
+- Environment baseline (2026-12-03): Python 3.11.8, numpy 2.4.6, opencv 5.1.0, onnxruntime 1.32.0,
+  insightface 2.1, PySide6 6.12.1, pyvirtualcam 0.15.0. OBS Studio not installed yet (needed in M8).
