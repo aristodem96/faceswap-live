@@ -70,9 +70,10 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Visual check on the camera while talking (2026-12-03)
 
 ## M6 — Multiple sources
-- [ ] Source gallery (thumbnails), add/remove, click to select
-- [ ] Hotkeys 1–9 to switch source instantly (embeddings precomputed)
-- [ ] Original / Swapped toggle (button + hotkey)
+- [x] Source gallery (thumbnails), add/remove, click to select (D30)
+- [x] Hotkeys 1–9 to switch source instantly (embeddings precomputed)
+- [x] Original / Swapped toggle (button + hotkey 0)
+- [x] Visual check: gallery, hotkeys, restore after restart (2026-12-03)
 
 ## M7 — Enhancement (GFPGAN / CodeFormer ONNX)
 - [ ] Choose model(s), add to manifest — **ask before downloading**

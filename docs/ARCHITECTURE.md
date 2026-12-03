@@ -98,6 +98,7 @@ Inside processing (M4, D23–D25):
 - `core/landmarks.py` — `FaceLandmarker` (2d106det), `face_outline()`, `region_mask()` (D26).
 - `core/source_faces.py` — `SourceFace(path, embedding, thumbnail, faces_in_photo)`;
   `FaceEmbedder` (ArcFace w600k_r50, CPU); `load_source_face()` (largest face). Once per photo.
+- `core/source_gallery.py` — `SourceGallery`: ordered source faces + selection (M6, D30).
 - `core/swapper.py` — `FaceSwapper` (inswapper FP16 on CoreML MLProgram/GPU; `source_latent()` once
   per source; `generate(aligned, latent)`), `paste_back()` (ROI only, precomputed 128×128 soft
   mask, elliptical), `swap_face()`; `Swapper` is the per-model adapter (D24).
@@ -109,7 +110,8 @@ Inside processing (M4, D23–D25):
 - `core/enhancer.py` — optional GFPGAN/CodeFormer ONNX.
 - `core/pipeline.py` — `Pipeline` (processing thread, SwapJob, publish in order), `Presenter`.
 - `output/virtual_cam.py`, `output/recorder.py` — sinks implementing a small `FrameSink` protocol.
-- `ui/main_window.py`, `ui/widgets/*`, `ui/bridge.py` — Qt only, no processing logic.
+- `ui/main_window.py`, `ui/source_gallery.py` (thumbnail strip), `ui/video_widget.py`,
+  `ui/overlay.py`, `ui/bridge.py` — Qt only, no processing logic.
 - `utils/fps.py`, `utils/timing.py`, `utils/image.py`.
 
 ## Error model

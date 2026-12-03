@@ -52,6 +52,7 @@ def make_window(
     requests: list[int] | None = None,
     detector: LazyModel[Detector] | None = None,
     swapper: LazyModel[Any] | None = None,
+    config: AppConfig | None = None,
 ) -> MainWindow:
     def request() -> CameraAccess:
         if requests is not None:
@@ -65,7 +66,7 @@ def make_window(
         return LiveSession(index, source_factory=lambda _i: cam, **kwargs)
 
     return MainWindow(
-        AppConfig(),
+        config or AppConfig(),
         probe=lambda: devices,
         session_factory=factory,
         access_check=lambda: access,
@@ -203,11 +204,11 @@ def test_detector_error_is_not_fatal(qapp: QApplication, monkeypatch: pytest.Mon
     window.close()
 
 
-def write_photo(tmp_path: Any) -> Any:
+def write_photo(tmp_path: Any, name: str = "me.png") -> Any:
     import cv2
     import numpy as np
 
-    path = tmp_path / "me.png"
+    path = tmp_path / name
     cv2.imwrite(str(path), np.full((300, 400, 3), 128, np.uint8))
     return path
 
@@ -221,12 +222,16 @@ def test_load_source_and_swap(qapp: QApplication, tmp_path: Any) -> None:
     assert process_until(qapp, lambda: window._source is not None)
     assert window.source_label.text() == "me.png"
     assert window.config.source_path.endswith("me.png")
-    assert not window.source_thumb.pixmap().isNull()
+    assert window.gallery_widget.count() == 1 and window.config.source_paths == [
+        str(tmp_path / "me.png")
+    ]
     # Swapped frames contain the fake swapper's white square.
     assert process_until(
         qapp, lambda: window.video._frame is not None and window.video._frame.max() == 255
     )
-    window.swap_checkbox.setChecked(False)
+    window.swap_button.original_button.click()
+    assert not window.config.swap_enabled and window.swap_button.original_button.isChecked()
+    assert not window.swap_button.swapped_button.isChecked()
     assert process_until(
         qapp, lambda: window.video._frame is not None and window.video._frame.max() < 255
     )
@@ -272,7 +277,7 @@ def test_missing_swapper_disables_swap_only(
     assert process_until(qapp, lambda: bool(shown))
     assert "inswapper_128.onnx" in shown[0]
     assert window.is_running
-    assert not window.swap_checkbox.isEnabled()
+    assert not window.swap_button.isEnabled()
     assert window.boxes_checkbox.isEnabled()
     assert window.config.swap_enabled
     window.stop_session()
@@ -315,3 +320,79 @@ def test_mouth_controls_update_config_and_settings(qapp: QApplication) -> None:
     settings = window._pipeline_settings()
     assert settings.mouth_mask and settings.mouth_size == 1.8 and settings.mouth_feather == 0.3
     window.close()
+
+
+def load_faces(qapp: QApplication, window: MainWindow, paths: list[Any]) -> None:
+    window.load_sources(paths)
+    assert process_until(qapp, lambda: len(window.gallery) == len(paths))
+
+
+def test_gallery_select_remove_and_hotkeys(qapp: QApplication, tmp_path: Any) -> None:
+    window = make_window(FakeCamera())
+    paths = [write_photo(tmp_path, f"{name}.png") for name in ("a", "b", "c")]
+    load_faces(qapp, window, paths)
+    # A user load selects each added face → the last one.
+    assert window._source is not None and window._source.path == paths[2]
+    assert window.gallery_widget.count() == 3 and window.source_label.text() == "c.png"
+    assert window.config.source_paths == [str(p) for p in paths]
+
+    window.gallery_widget.face_selected.emit(0)  # click
+    assert window.config.source_path == str(paths[0])
+    assert window._pipeline_settings().source is window.gallery.items[0]
+
+    window.swap_button.setChecked(False)
+    window._on_source_hotkey(1)  # key "2": select + swap on
+    assert window._source is window.gallery.items[1] and window.swap_button.isChecked()
+    window._on_source_hotkey(7)  # no 8th face: nothing changes
+    assert window.gallery.selected_index == 1
+
+    window._toggle_swap()  # key "0"
+    assert not window.config.swap_enabled and window.swap_button.original_button.isChecked()
+    window._toggle_swap()
+    assert window.config.swap_enabled
+
+    window.remove_source(1)  # selected b → c
+    assert [s.path.name for s in window.gallery.items] == ["a.png", "c.png"]
+    assert window.source_label.text() == "c.png" and window.config.source_path == str(paths[2])
+    window._on_remove_clicked()
+    window._on_remove_clicked()
+    assert window._source is None and window.config.source_paths == []
+    assert not window.remove_face_button.isEnabled()
+    assert window.source_label.text() == "No face loaded"
+    window.close()
+
+
+def test_saved_gallery_is_restored_with_selection(qapp: QApplication, tmp_path: Any) -> None:
+    paths = [write_photo(tmp_path, f"{name}.png") for name in ("a", "b", "c")]
+    config = AppConfig(
+        source_paths=[str(p) for p in paths] + [str(tmp_path / "deleted.png")],
+        source_path=str(paths[1]),
+    )
+    window = make_window(FakeCamera(), config=config)
+    assert process_until(qapp, lambda: len(window.gallery) == 3)
+    assert window._source is not None and window._source.path == paths[1]
+    assert window.config.source_paths == [str(p) for p in paths]  # missing file dropped
+    window.close()
+
+
+def test_old_config_with_single_source_is_migrated(qapp: QApplication, tmp_path: Any) -> None:
+    path = write_photo(tmp_path)
+    window = make_window(FakeCamera(), config=AppConfig(source_path=str(path)))
+    assert process_until(qapp, lambda: window._source is not None)
+    assert window.config.source_paths == [str(path)]
+    window.close()
+
+
+def test_swap_switch_segments(qapp: QApplication) -> None:
+    from faceswap.ui.swap_switch import SwapSwitch
+
+    switch = SwapSwitch(True)
+    seen: list[bool] = []
+    switch.toggled.connect(seen.append)
+    switch.swapped_button.click()  # clicking the active half keeps it active, no signal
+    assert switch.isChecked() and switch.swapped_button.isChecked() and seen == []
+    switch.original_button.click()
+    assert not switch.isChecked() and switch.original_button.isChecked()
+    assert not switch.swapped_button.isChecked() and seen == [False]
+    switch.toggle()
+    assert switch.isChecked() and seen == [False, True]

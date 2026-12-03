@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import tempfile
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Self
 
@@ -33,7 +33,9 @@ class AppConfig:
     show_face_boxes: bool = True  # debug view: boxes + landmarks on the preview
     # Face swap (M3)
     swap_enabled: bool = True
-    source_path: str = ""  # last loaded source photo
+    source_path: str = ""  # selected source photo
+    # Source gallery (M6), in display order. Empty + source_path set = config from before M6.
+    source_paths: list[str] = field(default_factory=list)
     # Square detector input, multiple of 32. Renamed from det_size (was 640) in M4: old saved
     # values are ignored on purpose (D23).
     detector_input_size: int = 320
@@ -66,8 +68,16 @@ class AppConfig:
             if type(value) is not type(default_value):
                 logger.warning("Config key %r has invalid value %r; using default", f.name, value)
                 continue
+            if isinstance(value, list):  # only lists of strings exist (source_paths)
+                value = [v for v in value if isinstance(v, str)]
             kwargs[f.name] = value
         return cls(**kwargs)
+
+    def gallery_paths(self) -> list[str]:
+        """Source photos to load at startup (migrates the single source_path of older configs)."""
+        if self.source_paths:
+            return list(self.source_paths)
+        return [self.source_path] if self.source_path else []
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

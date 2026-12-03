@@ -22,6 +22,7 @@ class CoreBridge(QObject):
     cameras_found = Signal(object)  # list[CameraDevice]
     source_loaded = Signal(int, object)  # request id, SourceFace
     source_failed = Signal(int, str)  # request id, message
+    sources_done = Signal(int)  # request id: the whole batch was processed
     model_failed = Signal(str, str)  # model name, message
 
     def __init__(self, parent: QObject | None = None) -> None:

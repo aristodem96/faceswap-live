@@ -248,3 +248,19 @@ face, and the mouth edge is feathered together with the face. Geometry: outer li
 "size" (default 130 %), Gaussian edge centered on the contour, width "edge" (default 15 % of the
 mouth width). Works with both face masks (the oval then also needs landmarks). Off by default; the
 UI has "Keep my mouth" + Size/Edge sliders, applied live.
+
+### D30. Source gallery, hotkeys and the Original/Swapped toggle (2026-12-03)
+- `core.source_gallery.SourceGallery` (no Qt) holds the loaded SourceFaces in order and the
+  selection; each already has its embedding, so switching is a settings reference swap (the
+  inswapper latent, one 512×512 matmul, is recomputed on the first frame after a switch).
+- Config: `source_paths` (gallery order) + `source_path` (selected). An old config with only
+  `source_path` becomes a one-face gallery; photos that no longer exist are dropped on startup.
+- Photos load sequentially in one background thread per "Add faces…" batch (order kept). A user
+  batch selects each added face and shows failures in one dialog; the startup batch restores the
+  saved selection and only reports in the status bar.
+- The old "Swap" checkbox became a two-segment switch [ Original | Swapped ] (`ui/swap_switch.py`;
+  the highlighted half is the current state — a single toggle button whose label showed the state
+  read like an action and confused the user). "Original" turns the swap
+  off for the whole output (preview and, from M8, the virtual camera): the point is to show the
+  real face in a call. Keys: 1-9 select a face AND switch to Swapped; 0 toggles. Space was not
+  used: it would also press the focused button.

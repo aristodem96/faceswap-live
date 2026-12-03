@@ -1,4 +1,4 @@
-"""Main window: camera, swap model + performance mode, Start/Stop, preview. Wiring only."""
+"""Main window: camera, source gallery, swap model + mode, Start/Stop, preview. Wiring only."""
 
 from __future__ import annotations
 
@@ -6,12 +6,14 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QImage, QPixmap
+from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -42,9 +44,12 @@ from faceswap.core.permissions import (
 from faceswap.core.pipeline import PipelineSettings, ProcessedFrame, pipeline_settings
 from faceswap.core.session import LiveSession, SessionStats
 from faceswap.core.source_faces import Embedder, SourceFace, load_source_face
+from faceswap.core.source_gallery import HOTKEY_SLOTS, SourceGallery
 from faceswap.core.swapper import Swapper
 from faceswap.ui.bridge import CoreBridge
 from faceswap.ui.overlay import format_overlay
+from faceswap.ui.source_gallery import SourceGalleryWidget
+from faceswap.ui.swap_switch import SwapSwitch
 from faceswap.ui.video_widget import VideoWidget
 from faceswap.utils.fps import FpsMeter
 
@@ -121,8 +126,11 @@ class MainWindow(QMainWindow):
         )
         self.embedder = self.models.embedder
         self._watched: set[int] = set()  # LazyModels with a failure callback attached
-        self._source: SourceFace | None = None
-        self._source_request = 0  # ignore results of superseded loads
+        self.gallery = SourceGallery()
+        self._load_request = 0
+        self._user_loads: set[int] = set()  # requests started by the user (select + report)
+        self._load_failures: dict[int, list[str]] = {}
+        self._startup_selection = config.source_path  # selected face before the last exit
 
         self.bridge = CoreBridge(self)
         self.bridge.result_ready.connect(self._on_result_ready)
@@ -131,6 +139,7 @@ class MainWindow(QMainWindow):
         self.bridge.cameras_found.connect(self._on_cameras_found)
         self.bridge.source_loaded.connect(self._on_source_loaded)
         self.bridge.source_failed.connect(self._on_source_failed)
+        self.bridge.sources_done.connect(self._on_sources_done)
         self.bridge.model_failed.connect(self._on_model_failed)
         self._model_errors_shown: set[str] = set()
 
@@ -154,18 +163,21 @@ class MainWindow(QMainWindow):
         )
         self.boxes_checkbox.setChecked(config.show_face_boxes)
         self.boxes_checkbox.toggled.connect(self._on_boxes_toggled)
-        self.load_face_button = QPushButton("Load face…")
-        self.load_face_button.setToolTip("Choose a photo with the face to swap in")
+        self.load_face_button = QPushButton("Add faces…")
+        self.load_face_button.setToolTip("Add photos with faces to swap in (several at once)")
         self.load_face_button.clicked.connect(self.choose_source)
-        self.source_thumb = QLabel()
-        self.source_thumb.setFixedSize(48, 48)
-        self.source_thumb.setScaledContents(True)
-        self.source_thumb.setStyleSheet("border: 1px solid #555;")
+        self.remove_face_button = QPushButton("Remove")
+        self.remove_face_button.setToolTip("Remove the selected face from the gallery (Delete)")
+        self.remove_face_button.clicked.connect(self._on_remove_clicked)
+        self.gallery_widget = SourceGalleryWidget()
+        self.gallery_widget.face_selected.connect(self.select_source)
+        self.gallery_widget.remove_requested.connect(self.remove_source)
         self.source_label = QLabel("No face loaded")
-        self.swap_checkbox = QCheckBox("Swap")
-        self.swap_checkbox.setToolTip("Replace faces in the video with the loaded face")
-        self.swap_checkbox.setChecked(config.swap_enabled)
-        self.swap_checkbox.toggled.connect(self._on_swap_toggled)
+        self.swap_button = SwapSwitch(config.swap_enabled)  # checked = Swapped
+        self.swap_button.toggled.connect(self._on_swap_toggled)
+        for slot in range(HOTKEY_SLOTS):
+            QShortcut(QKeySequence(str(slot + 1)), self, partial(self._on_source_hotkey, slot))
+        QShortcut(QKeySequence("0"), self, self._toggle_swap)
         self.model_combo = QComboBox()
         self.model_combo.setToolTip("Face swap model (only models found in the models folder)")
         for info in self.models.available_models():
@@ -222,9 +234,15 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.boxes_checkbox)
         controls.addWidget(self.overlay_checkbox)
 
+        gallery_row = QHBoxLayout()
+        gallery_buttons = QVBoxLayout()
+        gallery_buttons.addWidget(self.load_face_button)
+        gallery_buttons.addWidget(self.remove_face_button)
+        gallery_row.addLayout(gallery_buttons)
+        gallery_row.addWidget(self.gallery_widget, stretch=1)
+        gallery_row.addWidget(self.swap_button)
+
         source_row = QHBoxLayout()
-        source_row.addWidget(self.load_face_button)
-        source_row.addWidget(self.source_thumb)
         source_row.addWidget(self.source_label)
         source_row.addStretch(1)
         source_row.addWidget(QLabel("Model:"))
@@ -233,7 +251,6 @@ class MainWindow(QMainWindow):
         source_row.addWidget(self.mode_combo)
         source_row.addWidget(QLabel("Mask:"))
         source_row.addWidget(self.mask_combo)
-        source_row.addWidget(self.swap_checkbox)
 
         mouth_row = QHBoxLayout()
         mouth_row.addStretch(1)
@@ -247,6 +264,7 @@ class MainWindow(QMainWindow):
 
         root = QVBoxLayout()
         root.addLayout(controls)
+        root.addLayout(gallery_row)
         root.addLayout(source_row)
         root.addLayout(mouth_row)
         root.addWidget(self.video, stretch=1)
@@ -257,8 +275,10 @@ class MainWindow(QMainWindow):
         # After the window is shown: a permission prompt may block the main thread.
         QTimer.singleShot(0, self.refresh_cameras)
         self._preload_models()
-        if config.source_path and Path(config.source_path).is_file():
-            self.load_source(Path(config.source_path))
+        self._sources_changed(sync_config=False)
+        saved = [Path(p) for p in config.gallery_paths() if Path(p).is_file()]
+        if saved:
+            self.load_sources(saved, user=False)
 
     # ------------------------------------------------------------------ models
 
@@ -348,11 +368,10 @@ class MainWindow(QMainWindow):
         self._preload_models()
         # Controls disabled by a failure of the previous model may work again.
         if self.detector.state != "failed" and self.swapper.state != "failed":
-            self.swap_checkbox.setEnabled(True)
-            self.swap_checkbox.setToolTip("Replace faces in the video with the loaded face")
-            self.swap_checkbox.blockSignals(True)
-            self.swap_checkbox.setChecked(self.config.swap_enabled)
-            self.swap_checkbox.blockSignals(False)
+            self.swap_button.setEnabled(True)
+            self.swap_button.blockSignals(True)
+            self.swap_button.setChecked(self.config.swap_enabled)
+            self.swap_button.blockSignals(False)
         if self.is_running:  # the session's models are fixed: restart with the new ones
             self.stop_session()
             self.start_session()
@@ -495,11 +514,11 @@ class MainWindow(QMainWindow):
         if self.detector.state == "failed" or self.embedder.state == "failed":
             self.load_face_button.setEnabled(False)
             self.load_face_button.setToolTip(f"Unavailable: {message}")
-        disabled: list[QCheckBox] = []
+        disabled: list[QAbstractButton | SwapSwitch] = []
         if self.detector.state == "failed":
-            disabled += [self.boxes_checkbox, self.swap_checkbox]
+            disabled += [self.boxes_checkbox, self.swap_button]
         if self.swapper.state == "failed":
-            disabled.append(self.swap_checkbox)
+            disabled.append(self.swap_button)
         for box in disabled:
             box.blockSignals(True)
             box.setChecked(False)
@@ -549,70 +568,128 @@ class MainWindow(QMainWindow):
         if self._session is not None:
             self._session.update_settings(self._pipeline_settings())
 
+    def _toggle_swap(self) -> None:
+        if self.swap_button.isEnabled():
+            self.swap_button.toggle()
+
     # ------------------------------------------------------------------ source face
+
+    @property
+    def _source(self) -> SourceFace | None:
+        return self.gallery.selected
 
     def choose_source(self) -> None:
         start_dir = str(Path(self.config.source_path).parent) if self.config.source_path else ""
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Choose a face photo", start_dir, "Images (*.jpg *.jpeg *.png *.bmp *.webp)"
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Add face photos", start_dir, "Images (*.jpg *.jpeg *.png *.bmp *.webp)"
         )
-        if path:
-            self.load_source(Path(path))
+        if paths:
+            self.load_sources([Path(p) for p in paths])
 
     def load_source(self, path: Path) -> None:
-        """Detect + embed the face in a background thread (models may still be loading)."""
-        self._source_request += 1
-        request = self._source_request
-        self.load_face_button.setEnabled(False)
-        self.source_label.setText(f"Loading {path.name}…")
+        self.load_sources([path])
+
+    def load_sources(self, paths: Sequence[Path], *, user: bool = True) -> None:
+        """Detect + embed each photo in one background thread (models may still be loading).
+
+        Faces are added to the gallery in order as they load. A user load selects the added
+        face and reports failures in a dialog; the startup load (user=False) restores the
+        saved selection and only reports in the status bar.
+        """
+        self._load_request += 1
+        request = self._load_request
+        if user:
+            self._user_loads.add(request)
+        self._load_failures[request] = []
+        self.statusBar().showMessage(f"Loading {len(paths)} face photo(s)…")
         bridge, detector, embedder = self.bridge, self.detector, self.embedder
 
         def work() -> None:
             try:
-                det = detector.wait(120)
-                emb = embedder.wait(120)
-                if det is None or emb is None:
-                    error = detector.error or embedder.error
-                    raise error or RuntimeError("models did not load in time")
-                bridge.source_loaded.emit(request, load_source_face(path, det, emb))
-            except Exception as exc:
-                bridge.source_failed.emit(request, str(exc))
+                for path in paths:
+                    det = detector.wait(120)
+                    emb = embedder.wait(120)
+                    if det is None or emb is None:
+                        error = detector.error or embedder.error
+                        bridge.source_failed.emit(
+                            request, str(error or "models did not load in time")
+                        )
+                        return
+                    try:
+                        bridge.source_loaded.emit(request, load_source_face(path, det, emb))
+                    except Exception as exc:
+                        bridge.source_failed.emit(request, f"{path.name}: {exc}")
+            finally:
+                bridge.sources_done.emit(request)
 
-        threading.Thread(target=work, name="load-source", daemon=True).start()
+        threading.Thread(target=work, name="load-sources", daemon=True).start()
 
     def _on_source_loaded(self, request: int, source: SourceFace) -> None:
-        if request != self._source_request:
-            return
-        self.load_face_button.setEnabled(True)
-        self._source = source
-        self.config.source_path = str(source.path)
-        thumb = source.thumbnail
-        image = QImage(
-            thumb.data,
-            thumb.shape[1],
-            thumb.shape[0],
-            thumb.strides[0],
-            QImage.Format.Format_BGR888,
-        ).copy()  # own the pixels: the numpy buffer is not kept alive by QPixmap
-        self.source_thumb.setPixmap(QPixmap.fromImage(image))
-        self.source_label.setText(source.path.name)
-        self.source_label.setToolTip(str(source.path))
+        index = self.gallery.add(source)
+        restored = bool(self._startup_selection) and (
+            self.gallery.index_of(Path(self._startup_selection)) == index
+        )
+        if request in self._user_loads or restored:
+            self.gallery.select(index)
+        self._sources_changed()
         if source.faces_in_photo > 1:
             self.statusBar().showMessage(
-                f"{source.faces_in_photo} faces in the photo — using the largest one", 6000
+                f"{source.path.name}: {source.faces_in_photo} faces in the photo — "
+                "using the largest one",
+                6000,
             )
-        if self._session is not None:
-            self._session.update_settings(self._pipeline_settings())
 
     def _on_source_failed(self, request: int, message: str) -> None:
-        if request != self._source_request:
-            return
-        self.load_face_button.setEnabled(True)
-        self.source_label.setText(self._source.path.name if self._source else "No face loaded")
         if self.detector.state == "failed" or self.embedder.state == "failed":
             self._apply_model_failures(message)
             return  # _on_model_failed shows the message
-        QMessageBox.warning(self, "Cannot use this photo", message)
+        self._load_failures.setdefault(request, []).append(message)
+
+    def _on_sources_done(self, request: int) -> None:
+        failures = self._load_failures.pop(request, [])
+        user = request in self._user_loads
+        self._user_loads.discard(request)
+        if not failures:
+            self.statusBar().clearMessage()
+        elif user:
+            self.statusBar().clearMessage()
+            QMessageBox.warning(self, "Cannot use this photo", "\n\n".join(failures))
+        else:
+            self.statusBar().showMessage("Some saved faces could not be loaded", 8000)
+            logger.warning("Saved source faces not loaded: %s", "; ".join(failures))
+
+    def select_source(self, index: int) -> None:
+        if self.gallery.select(index):
+            self._sources_changed()
+
+    def _on_source_hotkey(self, index: int) -> None:
+        """Keys 1-9: pick that face and make sure the swap is on."""
+        if not self.gallery.select(index):
+            return
+        self._sources_changed()
+        if self.swap_button.isEnabled() and not self.swap_button.isChecked():
+            self.swap_button.setChecked(True)
+
+    def remove_source(self, index: int) -> None:
+        if self.gallery.remove(index) is not None:
+            self._sources_changed()
+
+    def _on_remove_clicked(self) -> None:
+        if (index := self.gallery.selected_index) is not None:
+            self.remove_source(index)
+
+    def _sources_changed(self, *, sync_config: bool = True) -> None:
+        """Gallery model changed: refresh the strip, label, config and pipeline source."""
+        source = self.gallery.selected
+        self.gallery_widget.show_sources(self.gallery.items, self.gallery.selected_index)
+        self.remove_face_button.setEnabled(source is not None)
+        self.source_label.setText(source.path.name if source else "No face loaded")
+        self.source_label.setToolTip(str(source.path) if source else "")
+        if sync_config:
+            self.config.source_paths = self.gallery.paths()
+            self.config.source_path = str(source.path) if source else ""
+        if self._session is not None:
+            self._session.update_settings(self._pipeline_settings())
 
     def _on_boxes_toggled(self, checked: bool) -> None:
         self.config.show_face_boxes = checked

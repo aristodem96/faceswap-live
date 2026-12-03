@@ -51,3 +51,19 @@ def test_default_path_is_in_application_support() -> None:
     assert path.name == "config.json"
     assert path.parent.name == "FaceSwapLive"
     assert path.parent.parent.name == "Application Support"
+
+
+def test_source_paths_roundtrip_and_validation(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    AppConfig(source_paths=["/a.png", "/b.png"], source_path="/b.png").save(path)
+    loaded = AppConfig.load(path)
+    assert loaded.source_paths == ["/a.png", "/b.png"] and loaded.source_path == "/b.png"
+    assert AppConfig.from_dict({"source_paths": ["/a.png", 3, None]}).source_paths == ["/a.png"]
+    assert AppConfig.from_dict({"source_paths": "/a.png"}).source_paths == []
+
+
+def test_gallery_paths_migrates_single_source() -> None:
+    assert AppConfig().gallery_paths() == []
+    assert AppConfig(source_path="/me.png").gallery_paths() == ["/me.png"]
+    both = AppConfig(source_path="/b.png", source_paths=["/a.png", "/b.png"])
+    assert both.gallery_paths() == ["/a.png", "/b.png"]
