@@ -67,3 +67,31 @@ def wait_until(predicate: Any, timeout_s: float = 3.0, step_s: float = 0.005) ->
             return True
         time.sleep(step_s)
     return bool(predicate())
+
+
+class FakeDetector:
+    """Returns one face centered in the frame; optionally slow."""
+
+    def __init__(self, delay_s: float = 0.0) -> None:
+        self.delay_s = delay_s
+        self.calls = 0
+
+    def detect(self, image: Any) -> list[Any]:
+        from faceswap.core.detector import DetectedFace
+
+        self.calls += 1
+        if self.delay_s:
+            time.sleep(self.delay_s)
+        h, w = image.shape[:2]
+        bbox = np.array([w * 0.25, h * 0.25, w * 0.75, h * 0.75], np.float32)
+        kps = np.array(
+            [
+                [w * 0.4, h * 0.4],
+                [w * 0.6, h * 0.4],
+                [w * 0.5, h * 0.5],
+                [w * 0.42, h * 0.6],
+                [w * 0.58, h * 0.6],
+            ],
+            np.float32,
+        )
+        return [DetectedFace(bbox=bbox, kps=kps, score=0.99)]

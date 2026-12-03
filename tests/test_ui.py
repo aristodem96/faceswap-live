@@ -16,11 +16,15 @@ from PySide6.QtWidgets import QApplication
 from faceswap.config import AppConfig
 from faceswap.core.cameras import CameraDevice
 from faceswap.core.capture import CaptureFormat
+from faceswap.core.detector import Detector
+from faceswap.core.errors import ModelNotFoundError
+from faceswap.core.models import LazyModel
 from faceswap.core.permissions import CameraAccess
+from faceswap.core.pipeline import ProcessedFrame
 from faceswap.core.session import LiveSession, SessionStats
 from faceswap.ui.main_window import MainWindow
 from faceswap.ui.overlay import format_overlay
-from tests.fakes import FakeCamera
+from tests.fakes import FakeCamera, FakeDetector
 
 
 @pytest.fixture(scope="module")
@@ -46,6 +50,7 @@ def make_window(
     access: CameraAccess = CameraAccess.AUTHORIZED,
     access_after_request: CameraAccess = CameraAccess.AUTHORIZED,
     requests: list[int] | None = None,
+    detector: LazyModel[Detector] | None = None,
 ) -> MainWindow:
     def request() -> CameraAccess:
         if requests is not None:
@@ -64,6 +69,7 @@ def make_window(
         session_factory=factory,
         access_check=lambda: access,
         access_request=request,
+        detector=detector or LazyModel("det", FakeDetector),
     )
 
 
@@ -114,12 +120,24 @@ def test_camera_error_stops_session_and_shows_message(
 
 
 def test_format_overlay() -> None:
+    import numpy as np
+
     stats = SessionStats(30.0, 29.5, 3, CaptureFormat(1280, 720, 30.0))
-    lines = format_overlay(stats, 29.9, 41.2, {"detect": 8.25})
+    result = ProcessedFrame(
+        seq=1,
+        t_capture_ns=0,
+        t_done_ns=0,
+        image=np.zeros((2, 2, 3), np.uint8),
+        timings_ms={"detect": 8.25},
+        status="Loading face detector…",
+    )
+    lines = format_overlay(stats, 29.9, 41.2, result)
     assert lines[0].startswith("Camera") and "1280x720" in lines[0]
     assert "dropped 3" in lines[1]
     assert "41.2 ms" in lines[3]
     assert "detect" in lines[4] and "8.2" in lines[4]
+    assert lines[5] == "Faces    0"
+    assert lines[6] == "Loading face detector…"
 
 
 def test_denied_permission_shows_hint_and_skips_probe(
@@ -144,4 +162,39 @@ def test_undetermined_permission_requests_then_probes(qapp: QApplication) -> Non
     assert process_until(qapp, lambda: window.start_button.isEnabled())
     assert requests == [1]
     assert window.camera_combo.count() == 1
+    window.close()
+
+
+def test_faces_reach_the_preview(qapp: QApplication) -> None:
+    window = make_window(FakeCamera(fps=100))
+    window.detector.wait(2.0)
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.start_session()
+    assert process_until(qapp, lambda: len(window.video._faces) == 1)
+    window.grab()  # forces a real paint incl. face drawing (offscreen)
+    window.boxes_checkbox.setChecked(False)
+    assert process_until(qapp, lambda: window.video._faces == ())
+    window.stop_session()
+    window.close()
+
+
+def test_detector_error_is_not_fatal(qapp: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+
+    def broken() -> Detector:
+        raise ModelNotFoundError("Missing model file(s): det_10g.onnx")
+
+    window = make_window(FakeCamera(fps=100), detector=LazyModel("det", broken))
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.start_session()
+    assert process_until(qapp, lambda: bool(shown))
+    assert "det_10g.onnx" in shown[0]
+    assert window.is_running, "camera keeps running without detection"
+    assert not window.boxes_checkbox.isChecked()
+    assert not window.boxes_checkbox.isEnabled()
+    assert window.config.show_face_boxes, "error must not overwrite the saved preference"
+    window.stop_session()
     window.close()

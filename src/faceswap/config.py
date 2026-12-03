@@ -28,6 +28,12 @@ class AppConfig:
     capture_width: int = 1280
     capture_height: int = 720
     show_overlay: bool = True
+    # Face detection (M2). Detection runs only when something needs faces (see
+    # core.pipeline.pipeline_settings); there is no separate "detect" switch (DECISIONS D17).
+    show_face_boxes: bool = True  # debug view: boxes + landmarks on the preview
+    det_size: int = 640  # square detector input; multiple of 32
+    det_thresh: float = 0.5
+    models_dir: str = ""  # empty = <project>/models
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
@@ -40,6 +46,9 @@ class AppConfig:
                 continue
             value = data[f.name]
             default_value = getattr(defaults, f.name)
+            # JSON has no int/float distinction: accept an int for a float field.
+            if type(default_value) is float and type(value) is int:
+                value = float(value)
             # bool is a subclass of int: don't accept True for an int field and vice versa.
             if type(value) is not type(default_value):
                 logger.warning("Config key %r has invalid value %r; using default", f.name, value)

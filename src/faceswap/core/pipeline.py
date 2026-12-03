@@ -1,6 +1,6 @@
 """Processing thread: takes the newest captured frame, runs enabled stages, publishes the result.
 
-M1: passthrough (no stages yet). Detection / swap / mouth mask / enhancement plug in here.
+Stages so far: detect (M2). Swap / mouth mask / enhancement plug in here later.
 """
 
 from __future__ import annotations
@@ -11,11 +11,32 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from faceswap.config import AppConfig
 from faceswap.core.capture import CapturedFrame, Frame
+from faceswap.core.detector import DetectedFace, Detector
+from faceswap.core.errors import FaceSwapError
 from faceswap.core.frame_slot import LatestSlot, SlotClosedError
-from faceswap.utils.fps import FpsMeter
+from faceswap.core.models import LazyModel
+from faceswap.utils.fps import FpsMeter, timed
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineSettings:
+    """Immutable; the UI replaces the whole object (atomic reference swap, no locks needed)."""
+
+    detect_faces: bool = True
+
+
+def pipeline_settings(config: AppConfig, *, detector_available: bool = True) -> PipelineSettings:
+    """Derive which stages run from user-facing settings.
+
+    Detection is not a user switch: it runs only when something consumes faces — the debug
+    face view now, the swap from M3 on (DECISIONS D17).
+    """
+    needs_faces = config.show_face_boxes
+    return PipelineSettings(detect_faces=needs_faces and detector_available)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +46,8 @@ class ProcessedFrame:
     t_done_ns: int  # time.perf_counter_ns() when processing finished
     image: Frame  # BGR, same size as the captured frame
     timings_ms: dict[str, float] = field(default_factory=dict)
+    faces: tuple[DetectedFace, ...] = ()  # in `image` pixel coordinates
+    status: str = ""  # short human-readable note for the overlay ("Loading face detector…")
 
 
 class Pipeline:
@@ -33,10 +56,18 @@ class Pipeline:
         input_slot: LatestSlot[CapturedFrame],
         output_slot: LatestSlot[ProcessedFrame],
         on_result: Callable[[ProcessedFrame], None] | None = None,
+        *,
+        detector: LazyModel[Detector] | None = None,
+        settings: PipelineSettings | None = None,
+        on_error: Callable[[FaceSwapError], None] | None = None,
     ) -> None:
         self._input = input_slot
         self._output = output_slot
         self._on_result = on_result
+        self._on_error = on_error
+        self._detector = detector
+        self.settings = settings or PipelineSettings()
+        self._reported: set[int] = set()  # ids of errors already reported (report once)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.fps_meter = FpsMeter()
@@ -60,16 +91,40 @@ class Pipeline:
                 logger.warning("Pipeline thread did not stop within %.1fs", timeout_s)
 
     def process(self, frame: CapturedFrame) -> ProcessedFrame:
-        """Run all stages on one frame. Pure function of the frame + config: unit-testable."""
+        """Run all enabled stages on one frame (called from the pipeline thread)."""
+        settings = self.settings  # read once: consistent for the whole frame
         timings: dict[str, float] = {}
-        image = frame.image  # passthrough until M2
+        faces: tuple[DetectedFace, ...] = ()
+        status = ""
+        image = frame.image
+
+        if settings.detect_faces and self._detector is not None:
+            detector = self._detector.get()
+            if detector is not None:
+                with timed(timings, "detect"):
+                    faces = tuple(detector.detect(image))
+            elif (error := self._detector.error) is not None:
+                self._report(error)
+                status = "Face detector unavailable"
+            else:
+                status = "Loading face detector…"
+
         return ProcessedFrame(
             seq=frame.seq,
             t_capture_ns=frame.t_capture_ns,
             t_done_ns=time.perf_counter_ns(),
             image=image,
             timings_ms=timings,
+            faces=faces,
+            status=status,
         )
+
+    def _report(self, error: FaceSwapError) -> None:
+        if id(error) in self._reported:
+            return
+        self._reported.add(id(error))
+        if self._on_error is not None:
+            self._on_error(error)
 
     def _run(self) -> None:
         last_seq = 0

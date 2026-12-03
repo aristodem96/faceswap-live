@@ -26,13 +26,15 @@ from PySide6.QtWidgets import (
 from faceswap.config import AppConfig
 from faceswap.core.cameras import CameraDevice, list_cameras
 from faceswap.core.capture import CaptureFormat
-from faceswap.core.errors import CAMERA_PERMISSION_HINT, CameraError
+from faceswap.core.detector import Detector, lazy_face_detector
+from faceswap.core.errors import CAMERA_PERMISSION_HINT, CameraError, FaceSwapError
+from faceswap.core.models import LazyModel, resolve_models_dir
 from faceswap.core.permissions import (
     CameraAccess,
     camera_access,
     request_camera_access_on_main_thread,
 )
-from faceswap.core.pipeline import ProcessedFrame
+from faceswap.core.pipeline import PipelineSettings, ProcessedFrame, pipeline_settings
 from faceswap.core.session import LiveSession, SessionStats
 from faceswap.ui.bridge import CoreBridge
 from faceswap.ui.overlay import format_overlay
@@ -47,6 +49,7 @@ class Session(Protocol):
 
     def start(self) -> None: ...
     def stop(self) -> None: ...
+    def update_settings(self, settings: PipelineSettings) -> None: ...
     def latest_result(self) -> ProcessedFrame | None: ...
     def stats(self) -> SessionStats: ...
 
@@ -59,8 +62,10 @@ class SessionFactory(Protocol):
         width: int,
         height: int,
         on_result: Callable[[ProcessedFrame], None],
-        on_error: Callable[[CameraError], None],
+        on_error: Callable[[FaceSwapError], None],
         on_started: Callable[[CaptureFormat], None],
+        detector: LazyModel[Detector] | None,
+        settings: PipelineSettings,
     ) -> Session: ...
 
 
@@ -73,6 +78,7 @@ class MainWindow(QMainWindow):
         session_factory: SessionFactory = LiveSession,
         access_check: Callable[[], CameraAccess] = camera_access,
         access_request: Callable[[], CameraAccess] = request_camera_access_on_main_thread,
+        detector: LazyModel[Detector] | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("FaceSwap Live")
@@ -84,6 +90,14 @@ class MainWindow(QMainWindow):
         self._session: Session | None = None
         self._session_id = 0
         self._display_fps = FpsMeter()
+        # Shared across sessions; loads in the background (CoreML init takes seconds).
+        self.detector = detector or lazy_face_detector(
+            resolve_models_dir(config.models_dir),
+            det_size=config.det_size,
+            det_thresh=config.det_thresh,
+        )
+        self.detector.request()  # always: the swap (M3) needs it too; ready by the time of Start
+        self._detector_failed = False
 
         self.bridge = CoreBridge(self)
         self.bridge.result_ready.connect(self._on_result_ready)
@@ -105,6 +119,12 @@ class MainWindow(QMainWindow):
         self.overlay_checkbox = QCheckBox("Overlay")
         self.overlay_checkbox.setChecked(config.show_overlay)
         self.overlay_checkbox.toggled.connect(self._on_overlay_toggled)
+        self.boxes_checkbox = QCheckBox("Show faces")
+        self.boxes_checkbox.setToolTip(
+            "Debug view: run face detection and draw boxes + landmarks on the preview only"
+        )
+        self.boxes_checkbox.setChecked(config.show_face_boxes)
+        self.boxes_checkbox.toggled.connect(self._on_boxes_toggled)
 
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Camera:"))
@@ -112,6 +132,7 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.refresh_button)
         controls.addWidget(self.start_button)
         controls.addStretch(1)
+        controls.addWidget(self.boxes_checkbox)
         controls.addWidget(self.overlay_checkbox)
 
         root = QVBoxLayout()
@@ -203,10 +224,14 @@ class MainWindow(QMainWindow):
             width=self.config.capture_width,
             height=self.config.capture_height,
             on_result=bridge.notify_result,
-            on_error=lambda exc: bridge.session_error.emit(sid, str(exc)),
+            on_error=lambda exc: bridge.session_error.emit(
+                sid, str(exc), isinstance(exc, CameraError)
+            ),
             on_started=lambda fmt: bridge.session_started.emit(
                 sid, f"{fmt.width}x{fmt.height} @ {fmt.fps:.0f} fps"
             ),
+            detector=self.detector,
+            settings=self._pipeline_settings(),
         )
         self._display_fps.reset()
         self._session.start()
@@ -230,12 +255,26 @@ class MainWindow(QMainWindow):
         if sid == self._session_id and self.is_running:
             self.statusBar().showMessage(f"Camera {self.config.camera_index}: {description}")
 
-    def _on_session_error(self, sid: int, message: str) -> None:
+    def _on_session_error(self, sid: int, message: str, is_camera_error: bool) -> None:
         if sid != self._session_id:
             return  # late error from an already stopped session
-        self.stop_session()
-        self.statusBar().showMessage("Camera error")
-        QMessageBox.warning(self, "Camera error", message)
+        if is_camera_error:
+            self.stop_session()
+            self.statusBar().showMessage("Camera error")
+            QMessageBox.warning(self, "Camera error", message)
+            return
+        # Model problems are not fatal: keep the camera running, turn the feature off for this
+        # run only — the saved preference stays, so the next launch tries again.
+        self._detector_failed = True
+        self.boxes_checkbox.blockSignals(True)
+        self.boxes_checkbox.setChecked(False)
+        self.boxes_checkbox.blockSignals(False)
+        self.boxes_checkbox.setEnabled(False)
+        self.boxes_checkbox.setToolTip(f"Face detection unavailable: {message}")
+        if self._session is not None:
+            self._session.update_settings(self._pipeline_settings())
+        self.statusBar().showMessage("Face detection unavailable")
+        QMessageBox.warning(self, "Face detection unavailable", message)
 
     def _on_result_ready(self) -> None:
         self.bridge.ack_result()
@@ -245,16 +284,15 @@ class MainWindow(QMainWindow):
         if result is None:
             return
         self._display_fps.tick()
-        self.video.set_frame(result.image)
+        self.video.set_faces(result.faces if self.boxes_checkbox.isChecked() else ())
         if self.overlay_checkbox.isChecked():
             latency_ms = (time.perf_counter_ns() - result.t_capture_ns) / 1e6
             self.video.set_overlay(
-                format_overlay(
-                    self._session.stats(), self._display_fps.fps, latency_ms, result.timings_ms
-                )
+                format_overlay(self._session.stats(), self._display_fps.fps, latency_ms, result)
             )
         else:
             self.video.set_overlay([])
+        self.video.set_frame(result.image)  # triggers the repaint
 
     # ------------------------------------------------------------------ misc
 
@@ -263,6 +301,14 @@ class MainWindow(QMainWindow):
         if not checked:
             self.video.set_overlay([])
             self.video.update()
+
+    def _pipeline_settings(self) -> PipelineSettings:
+        return pipeline_settings(self.config, detector_available=not self._detector_failed)
+
+    def _on_boxes_toggled(self, checked: bool) -> None:
+        self.config.show_face_boxes = checked
+        if self._session is not None:
+            self._session.update_settings(self._pipeline_settings())
 
     def _set_controls_enabled(self, enabled: bool) -> None:
         self.camera_combo.setEnabled(enabled)

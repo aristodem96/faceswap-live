@@ -1,6 +1,6 @@
 # Architecture
 
-Status: M1 implemented (capture → passthrough pipeline → UI). Later modules are still design.
+Status: M2 implemented (capture → pipeline[detect] → UI). Later modules are still design.
 
 ## Goals that shape the design
 1. Low latency over completeness: always process the *newest* frame; drop stale ones.
@@ -43,7 +43,7 @@ Status: M1 implemented (capture → passthrough pipeline → UI). Later modules 
 | Stage | Object | Format |
 |---|---|---|
 | Capture | `CapturedFrame(seq, t_capture_ns, image)` | `uint8 (720,1280,3)` BGR, C-contiguous |
-| Detection input | `image_small` | BGR downscaled (e.g. long side 640), scale factor kept |
+| Detection input | full frame | SCRFD resizes internally to det_size×det_size (letterboxed) |
 | Detection output | `Face` (insightface) | bbox `float32 (4,)`, kps `float32 (5,2)` in **full-frame** coords |
 | Swap input | aligned crop | `(128,128,3)` via affine `M` from kps (insightface `norm_crop`) |
 | Swap model I/O | ONNX tensors | target `float32 (1,3,128,128)` RGB [0,1]; source latent `float32 (1,512)` |
@@ -71,8 +71,11 @@ Exact model tensor layouts are to be verified against the installed insightface/
 - `core/errors.py` — `FaceSwapError`, `CameraError`, permission hint text.
 - `core/frame_slot.py` — generic `LatestSlot[T]`.
 - `core/models.py` — model paths, existence checks, `ModelNotFoundError`, providers/session options.
-- `core/detector.py` — `FaceDetector` (insightface FaceAnalysis, live: detection only; landmarks
-  module only when mouth mask needs it).
+- `core/models.py` — models dir resolution, `require_files()` → `ModelNotFoundError`,
+  `LazyModel[T]` (loads once in a background thread; `get()` never blocks).
+- `core/detector.py` — `FaceDetector` (insightface FaceAnalysis, detection only, single det_size,
+  CoreML), `DetectedFace(bbox, kps, score)` in frame pixels, `lazy_face_detector()`. Landmark
+  module only when mouth mask needs it (M5).
 - `core/tracker.py` — keeps last faces between detections, smooths kps (EMA), decides when to re-detect.
 - `core/source_faces.py` — `SourceFace` (photo, thumbnail, embedding, cached latent); loaded once.
 - `core/swapper.py` — `FaceSwapper` (inswapper ONNX session, custom ROI paste-back).

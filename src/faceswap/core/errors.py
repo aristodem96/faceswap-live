@@ -15,3 +15,11 @@ class FaceSwapError(Exception):
 
 class CameraError(FaceSwapError):
     """Camera cannot be opened or stopped delivering frames."""
+
+
+class ModelNotFoundError(FaceSwapError):
+    """A required model file is missing (we never auto-download, see DECISIONS D5)."""
+
+
+class ModelLoadError(FaceSwapError):
+    """A model file exists but could not be loaded / initialized."""

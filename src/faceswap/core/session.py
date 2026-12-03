@@ -1,6 +1,7 @@
 """A live session = camera capture thread + processing thread wired by latest-frame slots.
 
-This is the only object the UI drives: start(), stop(), latest_result(), stats().
+This is the only object the UI drives: start(), stop(), update_settings(), latest_result(),
+stats(). Models (e.g. the detector) are shared across sessions and passed in.
 """
 
 from __future__ import annotations
@@ -16,9 +17,11 @@ from faceswap.core.capture import (
     VideoSourceFactory,
     open_avfoundation,
 )
-from faceswap.core.errors import CameraError
+from faceswap.core.detector import Detector
+from faceswap.core.errors import FaceSwapError
 from faceswap.core.frame_slot import LatestSlot
-from faceswap.core.pipeline import Pipeline, ProcessedFrame
+from faceswap.core.models import LazyModel
+from faceswap.core.pipeline import Pipeline, PipelineSettings, ProcessedFrame
 
 logger = logging.getLogger(__name__)
 
@@ -44,9 +47,11 @@ class LiveSession:
         width: int = 1280,
         height: int = 720,
         on_result: Callable[[ProcessedFrame], None] | None = None,
-        on_error: Callable[[CameraError], None] | None = None,
+        on_error: Callable[[FaceSwapError], None] | None = None,
         on_started: Callable[[CaptureFormat], None] | None = None,
         source_factory: VideoSourceFactory = open_avfoundation,
+        detector: LazyModel[Detector] | None = None,
+        settings: PipelineSettings | None = None,
     ) -> None:
         self._frames: LatestSlot[CapturedFrame] = LatestSlot()
         self._results: LatestSlot[ProcessedFrame] = LatestSlot()
@@ -59,7 +64,14 @@ class LiveSession:
             on_started=on_started,
             on_error=on_error,
         )
-        self.pipeline = Pipeline(self._frames, self._results, on_result=on_result)
+        self.pipeline = Pipeline(
+            self._frames,
+            self._results,
+            on_result=on_result,
+            detector=detector,
+            settings=settings,
+            on_error=on_error,
+        )
         self._started = False
 
     def start(self) -> None:
@@ -76,6 +88,10 @@ class LiveSession:
         self.pipeline.stop()
         self._results.close()
         self._started = False
+
+    def update_settings(self, settings: PipelineSettings) -> None:
+        """Applies from the next processed frame (atomic reference swap)."""
+        self.pipeline.settings = settings
 
     def latest_result(self) -> ProcessedFrame | None:
         got = self._results.latest()

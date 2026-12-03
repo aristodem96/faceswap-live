@@ -76,3 +76,27 @@ ctypes (no new dependency): Denied/Restricted → message with the fix; NotDeter
 0 on the main thread to trigger the prompt; Authorized → enumerate in background.
 `QCameraPermission` was rejected: for a non-bundled Python process it reported Granted while
 AVFoundation said NotDetermined. — Alternative: pyobjc (cleaner API, extra dependency).
+
+### D14. Detector: CoreML, one det_size (640), background load (2026-12-03)
+Measured on a 1280x720 frame (insightface sample photo, 6 faces), p50:
+CoreML 640 = 11.2 ms; insightface default det_size (runs 128 AND 640 per frame) = 13.7 ms;
+CPU 640 = 66.4 ms; CPU 320 = 19.0 ms. CoreML session init ≈ 4 s → the detector is a `LazyModel`
+loaded in a background thread at app start and shared across sessions; frames pass through with
+a "Loading face detector…" status meanwhile. SCRFD resizes internally, so no separate downscale
+step is needed. — Alternatives: CPU 320 (fast init, worse small-face recall), loading on Start
+(4 s frozen preview). det_size / interval tuning revisited in M4.
+
+### D15. Model checksums pinned on first download (2026-12-03)
+InsightFace publishes no checksums. `buffalo_l.zip` SHA256 was computed on the first (approved)
+download and pinned in `scripts/download_models.py`; later downloads must match. — Alternative:
+no verification (silent corruption / tampering risk).
+
+### D16. Non-camera errors are non-fatal in the UI (2026-12-03)
+`CameraError` stops the session; model errors (`ModelNotFoundError`, `ModelLoadError`) show a
+message, switch the feature off and keep the preview running.
+
+### D17. No "Detect faces" switch — detection runs when something needs faces (2026-12-03)
+User feedback: two checkboxes ("Detect faces" + "Show faces") were confusing. Detection is an
+internal stage; `core.pipeline.pipeline_settings(config)` enables it when a consumer is on —
+the "Show faces" debug view now, the swap from M3 on. The detector still preloads at app start.
+On a detector error "Show faces" is unchecked and disabled for this run only (config unchanged).

@@ -26,12 +26,14 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Visual check by user: smooth preview, correct camera names, camera switch, clean close
 
 ## M2 — Face detection
-- [ ] `scripts/download_models.py` with SHA256 manifest (buffalo_l first) — **ask before downloading**
-- [ ] `core/detector.py`: FaceAnalysis wrapper, `allowed_modules`, providers, no auto-download (`ModelNotFoundError`)
-- [ ] `core/pipeline.py`: processing thread between capture slot and result slot; per-stage timings
-- [ ] Debug overlay: bboxes + 5 kps; detection ms in overlay
-- [ ] Verify which providers detection sessions actually use
-- [ ] Tests with a static image (marked `models`, skipped if models absent)
+- [x] `scripts/download_models.py` with SHA256 manifest (buffalo_l pinned) — downloaded with user approval
+- [x] `core/models.py`: models dir, `require_files` → `ModelNotFoundError`, `LazyModel` (background load)
+- [x] `core/detector.py`: FaceAnalysis detection-only, single det_size 640, CoreML, no auto-download
+- [x] `core/pipeline.py`: detect stage with timing, runtime `PipelineSettings`, errors reported once
+- [x] Debug view "Show faces": bboxes + 5 kps + score (preview only), detect ms + faces count in overlay; detection runs only when needed (D17)
+- [x] Verified providers: detection runs on CoreML (11 ms @720p vs 66 ms CPU)
+- [x] Tests: fake detector pipeline/UI tests; real detector on insightface sample photo (marked `models`)
+- [x] Visual check by user: box + landmarks follow the face, FPS / detect ms in overlay
 
 ## M3 — Face swap (single source)
 - [ ] Add `inswapper_128.onnx` to download manifest — **ask before downloading** (source, size, license)
@@ -87,5 +89,7 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
   insightface 2.1, PySide6 6.12.1, pyvirtualcam 0.15.0. OBS Studio not installed yet (needed in M8).
 - Camera 0 (FaceTime HD) measured headless: 1280x720 @ 29.9 fps, passthrough pipeline +0.12 ms,
   stop 17 ms. Opening the camera takes ~1.5 s (AVFoundation).
+- M2 headless on FaceTime camera: 30 fps captured / 29.9 processed, detect p50 11.3 ms (p95 13.6),
+  detector load 4.5 s (CoreML compile) in background.
 - OpenCV prints a harmless "out device of bound" line to stderr when probing; it bypasses
   `cv2.utils.logging` (native AVFoundation backend output).
