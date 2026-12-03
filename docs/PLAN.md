@@ -104,6 +104,10 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] "Light" mode: Low latency capped at an even 15 fps, default on base chips (D44)
 - [x] Self-measurement of the swap speed on each Mac; hints show expected FPS (D45)
 
+## M12 — Packaging
+- [x] `FaceSwap Live.app` + `.dmg` via PyInstaller, models downloaded on first start (D46)
+- [x] Logs to ~/Library/Logs, Help menu: models / log folders, app icon
+
 ## Known issues
 - `opencv-python` (full) is used, not headless: insightface 2.1 depends on it (D9).
 - Environment baseline (2026-12-03): Python 3.11.8, numpy 2.4.6, opencv 5.1.0, onnxruntime 1.32.0,

@@ -102,3 +102,13 @@ def test_manifest_names_match_enhancer_ids() -> None:
     for info in ENHANCERS:
         assert info.file in MANIFEST[info.id].expected_files
     assert MANIFEST["inswapper_128"].expected_files == (INSWAPPER_FP32,)
+
+
+def test_downloads_use_certifi_not_the_python_installer_certificates() -> None:
+    import certifi
+
+    from faceswap.core.model_catalog import ssl_context
+
+    ctx = ssl_context()
+    assert len(ctx.get_ca_certs()) > 50  # loaded from certifi's bundle
+    assert certifi.where().endswith("cacert.pem")

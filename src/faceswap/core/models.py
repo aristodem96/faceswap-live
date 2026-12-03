@@ -7,6 +7,7 @@ thread and the pipeline keeps showing frames until they are ready.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -22,6 +23,12 @@ LoadState = Literal["idle", "loading", "ready", "failed"]
 # src/faceswap/core/models.py -> project root (the package is installed in editable mode).
 PROJECT_DIR = Path(__file__).resolve().parents[3]
 DOWNLOAD_HINT = "Restart the app to download it, or run: uv run python scripts/download_models.py"
+APP_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "FaceSwapLive"
+
+
+def is_frozen() -> bool:
+    """True inside the packaged FaceSwap Live.app (PyInstaller, DECISIONS D46)."""
+    return bool(getattr(sys, "frozen", False))
 
 
 _INSIGHTFACE_IMPORT_LOCK = threading.Lock()
@@ -43,7 +50,9 @@ def import_insightface() -> None:
 
 
 def default_models_dir() -> Path:
-    return PROJECT_DIR / "models"
+    """<project>/models when run from source; the .app can't write into itself, so a packaged
+    app keeps models in ~/Library/Application Support/FaceSwapLive/models (D46)."""
+    return APP_SUPPORT_DIR / "models" if is_frozen() else PROJECT_DIR / "models"
 
 
 def resolve_models_dir(configured: str) -> Path:

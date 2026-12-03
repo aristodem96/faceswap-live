@@ -467,3 +467,29 @@ FPS per mode / enhancer comes from these two numbers with a small model calibrat
 Hints then read "~13 fps on this Mac", amber with ⚠ below 10 fps or when memory is below the
 requirement; until the first measurement finishes, the D44 tier hints are shown. Cost: loading
 the Neural Engine swap model once (it also makes a later switch to Smooth instant).
+
+### D46. A double-clickable FaceSwap Live.app built with PyInstaller (2026-12-03)
+Goal: copy the app to another Mac and run it without Python, uv or a terminal.
+Options: (a) PyInstaller .app — mature PySide6/onnxruntime/cv2/av/sounddevice hooks; (b) py2app —
+weak PySide6 support; (c) Briefcase — more setup, same result; (d) copy the project + uv — needs a
+terminal and internet, permissions stay with Terminal. Chose (a), dev dependency only.
+- `scripts/build_app.py` → `dist/FaceSwap Live.app` (~370 MB, arm64, macOS 13+) and
+  `dist/FaceSwap-Live-<version>.dmg` (~160 MB, app + /Applications link, `hdiutil` UDZO).
+  Spec: `packaging/faceswap.spec`; unused Qt modules, tkinter, matplotlib excluded.
+- Info.plist has camera and microphone usage strings: macOS asks for FaceSwap Live itself
+  (not for Terminal), and without them it would kill the app on camera access.
+- Models are not bundled (user's choice: ~1 GB, non-commercial licenses): a packaged app keeps
+  them in `~/Library/Application Support/FaceSwapLive/models` (an .app can't write into itself)
+  and offers the download on first start, as before; the FP16 copy is built locally.
+  Copying that folder from another Mac skips the download. Run from source: `<project>/models`.
+- Logs go to `~/Library/Logs/FaceSwap Live/faceswap.log` (no terminal); Help menu → Show Models
+  Folder / Show Log Folder.
+- Ad-hoc signature only (no paid Apple Developer ID, no notarization): on another Mac Gatekeeper
+  says the app "may contain malware". Since macOS 15 right-click → Open no longer bypasses it:
+  System Settings → Privacy & Security → Open Anyway, or `xattr -dr com.apple.quarantine` on the
+  app (the warning was seen on a second Mac). Real fix if ever needed: Developer ID + notarytool.
+- Icon drawn in code (`packaging/make_icon.py`, dark theme + electric blue) → `iconutil`.
+- Downloads use certifi's CA bundle (`model_catalog.ssl_context`, `certifi` now a direct
+  dependency): the python.org Python the app is built from looks for certificates in its
+  installer folder, so on another Mac every model download failed with
+  CERTIFICATE_VERIFY_FAILED. Reproduced here with a bogus SSL_CERT_FILE; certifi fixes it.

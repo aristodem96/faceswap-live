@@ -65,3 +65,14 @@ def test_done_callback_before_and_after_load() -> None:
     lazy.wait(2.0)
     lazy.add_done_callback(lambda m: seen.append(f"late:{m.state}"))
     assert seen == ["early:ready", "late:ready"]
+
+
+def test_packaged_app_keeps_models_in_application_support(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from faceswap.core.models import APP_SUPPORT_DIR, PROJECT_DIR, default_models_dir
+
+    assert default_models_dir() == PROJECT_DIR / "models"  # run from source
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert default_models_dir() == APP_SUPPORT_DIR / "models"
+    assert resolve_models_dir("") == APP_SUPPORT_DIR / "models"

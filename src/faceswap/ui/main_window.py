@@ -92,6 +92,7 @@ from faceswap.ui.theme import (
 )
 from faceswap.ui.video_widget import VideoWidget
 from faceswap.utils.fps import FpsMeter
+from faceswap.utils.paths import log_dir
 
 logger = logging.getLogger(__name__)
 
@@ -362,6 +363,7 @@ class MainWindow(QMainWindow):
         self.help_button.clicked.connect(self.show_help)
         self.accent_line = GlowLine()
         self._build_appearance_menu()
+        self._build_help_menu()
         self._restyle()
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._restyle)
         self.model_combo = HintComboBox()
@@ -1266,6 +1268,27 @@ class MainWindow(QMainWindow):
             group.addAction(action)
             menu.addAction(action)
             self.theme_actions[theme_id] = action
+
+    def _build_help_menu(self) -> None:
+        menu = self.menuBar().addMenu("Help")
+        menu.addAction("Keyboard Shortcuts and Tips", self.show_help)
+        menu.addSeparator()
+        menu.addAction("Show Models Folder", self.open_models_dir)
+        menu.addAction("Show Log Folder", self.open_log_dir)
+
+    def open_models_dir(self) -> None:
+        directory = self.models.models_dir
+        directory.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
+
+    def open_log_dir(self) -> None:
+        directory = log_dir()
+        if not directory.is_dir():  # run from source: logs go to the terminal only
+            QMessageBox.information(
+                self, "Log", "Run from source: the log is printed in the terminal."
+            )
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
 
     def set_theme(self, theme: str) -> None:
         self.config.theme = theme

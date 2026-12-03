@@ -4,32 +4,55 @@ from __future__ import annotations
 
 import argparse
 import logging
+import logging.handlers
 import sys
 
 from faceswap import __version__
 from faceswap.config import AppConfig, ConfigAutosaver, default_config_path
+from faceswap.utils.paths import log_file_path
 
 logger = logging.getLogger(__name__)
 
 
+LOG_FORMAT = "%(asctime)s %(levelname)-7s %(threadName)s %(name)s: %(message)s"
+
+
 def configure_logging(level: int = logging.INFO) -> None:
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)-7s %(threadName)s %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
-    )
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if getattr(sys, "frozen", False):  # the .app has no terminal: also log to a file (D46)
+        path = log_file_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handlers.append(
+                logging.handlers.RotatingFileHandler(
+                    path, maxBytes=2_000_000, backupCount=2, encoding="utf-8"
+                )
+            )
+        except OSError:
+            pass
+    logging.basicConfig(level=level, format=LOG_FORMAT, datefmt="%H:%M:%S", handlers=handlers)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="faceswap", description="Real-time webcam face swap")
     parser.add_argument("--version", action="version", version=f"FaceSwap Live {__version__}")
     parser.add_argument("--debug", action="store_true", help="verbose logging")
+    parser.add_argument(
+        "--check-downloads",
+        action="store_true",
+        help="check that every model URL is reachable over HTTPS (HEAD only, nothing is "
+        "downloaded) and exit",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     configure_logging(logging.DEBUG if args.debug else logging.INFO)
+    if args.check_downloads:
+        from faceswap.core.model_catalog import check_downloads
+
+        return 0 if check_downloads() else 1
 
     # Heavy imports after arg parsing, so `--version` / `--help` stay instant.
     import cv2

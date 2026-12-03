@@ -14,7 +14,7 @@ with a face from a photo, in real time. Output goes to an on-screen preview, a v
 Python **3.11 only** (insightface breaks on newer) · `uv` + `pyproject.toml` · PySide6 · OpenCV + numpy ·
 insightface (`buffalo_l` FaceAnalysis) · `inswapper_128.onnx` · onnxruntime with
 `["CoreMLExecutionProvider", "CPUExecutionProvider"]` · optional GFPGAN/CodeFormer ONNX ·
-pyvirtualcam · PyAV + sounddevice (recording, D40) · ruff, pytest, mypy. Propose before changing anything in the stack.
+pyvirtualcam · PyAV + sounddevice (recording, D40) · ruff, pytest, mypy · PyInstaller (dev only: .app, D46). Propose before changing anything in the stack.
 
 ## Commands
 ```bash
@@ -25,6 +25,7 @@ uv run ruff format . && uv run ruff check --fix .   # format + lint
 uv run mypy src                           # type check
 uv run python scripts/download_models.py  # fetch models into models/ (ASK USER FIRST)
 uv run python scripts/check_env.py        # verify onnxruntime providers / CoreML (M0)
+uv run python scripts/build_app.py         # dist/FaceSwap Live.app + .dmg (D46)
 ```
 Slash commands: `/run`, `/check`, `/next`, `/perf`, `/progress`. Subagents: `code-reviewer`,
 `perf-optimizer`, `macos-debugger`.

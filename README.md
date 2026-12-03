@@ -22,7 +22,28 @@ file with microphone sound.
 - Optional: [OBS Studio](https://obsproject.com/) 30+ for the virtual camera
   (`brew install --cask obs`)
 
-## Installation
+## Install on another Mac (ready-made app)
+1. Build the app once on the development Mac: `uv run python scripts/build_app.py` →
+   `dist/FaceSwap-Live-<version>.dmg` (~160 MB).
+2. Copy the .dmg to the other Mac (AirDrop, USB stick…), open it and drag **FaceSwap Live** to
+   **Applications**.
+3. First open: the app is not notarized by Apple (that needs a paid Developer ID), so macOS
+   says it "may contain malware". Once per Mac, either:
+   - try to open it, click **Done**, then System Settings → **Privacy & Security** → scroll to
+     *Security* → **Open Anyway** → password → open again → **Open Anyway**; or
+   - in Terminal: `xattr -dr com.apple.quarantine "/Applications/FaceSwap Live.app"`.
+   (Right-click → Open no longer bypasses this since macOS 15.)
+4. Allow the **camera** (and the **microphone** for recordings) when macOS asks.
+5. The app offers to download the models (~850 MB, once). To skip it, copy
+   `~/Library/Application Support/FaceSwapLive/models` from a Mac that already has them
+   (Help → Show Models Folder).
+6. For calls: install OBS Studio on that Mac as well (see Virtual camera below).
+
+Requirements: Apple Silicon, macOS 13+. Logs: Help → Show Log Folder. If model downloads fail,
+check the connection from Terminal (HEAD requests only, nothing is downloaded):
+`"/Applications/FaceSwap Live.app/Contents/MacOS/FaceSwap Live" --check-downloads`.
+
+## Installation (from source)
 ```bash
 git clone <repo-url> faceswap-live && cd faceswap-live
 uv sync                                    # .venv with Python 3.11 and all dependencies

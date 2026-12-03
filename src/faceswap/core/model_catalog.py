@@ -7,7 +7,9 @@ calls `install()` (DECISIONS D5, D32); `scripts/download_models.py` is the CLI o
 from __future__ import annotations
 
 import hashlib
+import logging
 import shutil
+import ssl
 import tempfile
 import threading
 import time
@@ -18,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from faceswap.core.errors import FaceSwapError
+
+logger = logging.getLogger(__name__)
 
 CHUNK = 1 << 20
 INSWAPPER_FP32 = "inswapper_128.onnx"
@@ -123,6 +127,33 @@ def missing_required(models_dir: Path) -> list[ModelSpec]:
     return missing
 
 
+def ssl_context() -> ssl.SSLContext:
+    """HTTPS with certifi's CA bundle. The python.org Python (and the packaged .app built from it)
+    looks for CA certificates in /Library/Frameworks/Python.framework/…/cert.pem, which exists
+    only where that installer ran: on another Mac every download failed with
+    CERTIFICATE_VERIFY_FAILED (D46)."""
+    import certifi
+
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+def check_downloads(timeout_s: float = 20.0) -> bool:
+    """HEAD every model URL with the app's TLS setup; logs one line each. Nothing is downloaded.
+    Diagnostic for the packaged app (`FaceSwap Live --check-downloads`)."""
+    ok = True
+    for spec in MANIFEST.values():
+        request = urllib.request.Request(
+            spec.url, method="HEAD", headers={"User-Agent": "faceswap-live-downloader"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout_s, context=ssl_context()) as r:
+                logger.info("OK   %s: HTTP %s, %s", spec.name, r.status, human_size(spec.size))
+        except OSError as exc:
+            ok = False
+            logger.error("FAIL %s: %s", spec.name, exc)
+    return ok
+
+
 def download(
     spec: ModelSpec,
     dest: Path,
@@ -134,7 +165,10 @@ def download(
     request = urllib.request.Request(spec.url, headers={"User-Agent": "faceswap-live-downloader"})
     done = 0
     try:
-        with urllib.request.urlopen(request, timeout=60) as resp, dest.open("wb") as out:
+        with (
+            urllib.request.urlopen(request, timeout=60, context=ssl_context()) as resp,
+            dest.open("wb") as out,
+        ):
             total = int(resp.headers.get("Content-Length") or spec.size)
             while chunk := resp.read(CHUNK):
                 if cancel is not None and cancel.is_set():
