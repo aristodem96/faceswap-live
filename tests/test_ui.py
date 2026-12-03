@@ -650,3 +650,94 @@ def test_recordings_button_opens_folder_in_finder(
     window.recordings_menu.actions()[2].trigger()  # Show in Finder
     assert opened == [str(folder)] and folder.is_dir()  # created if missing
     window.close()
+
+
+def test_recording_error_stops_and_reports(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    recorders: list[FakeRecorder] = []
+
+    def factory(path: Any, w: int, h: int, audio: bool) -> FakeRecorder:
+        recorders.append(FakeRecorder(path, w, h, audio))
+        return recorders[-1]
+
+    window = make_window(FakeCamera(fps=100), recorder_factory=factory)
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.start_session()
+    window.toggle_recording()
+    recorders[0].error = "No space left on device"
+    assert process_until(qapp, lambda: window._recorder is None, 2.0)  # timer noticed it
+    assert recorders[0].stopped and any("No space left" in text for text in shown)
+    window.stop_session()
+    window.close()
+
+
+def test_help_and_record_hotkey(qapp: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    texts: list[str] = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: texts.append(a[2]))
+    recorders: list[FakeRecorder] = []
+
+    def factory(path: Any, w: int, h: int, audio: bool) -> FakeRecorder:
+        recorders.append(FakeRecorder(path, w, h, audio))
+        return recorders[-1]
+
+    window = make_window(FakeCamera(fps=100), recorder_factory=factory)
+    window.help_button.click()
+    assert texts and "R" in texts[0] and "0" in texts[0]
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window._record_hotkey()  # camera not running: nothing happens
+    assert recorders == []
+    window.start_session()
+    window._record_hotkey()
+    assert recorders and recorders[0].started
+    window._record_hotkey()
+    assert recorders[0].stopped
+    window.stop_session()
+    window.close()
+
+
+def test_dark_theme_is_default_and_switchable(qapp: QApplication) -> None:
+    from faceswap.ui.theme import is_dark
+
+    config = AppConfig()
+    assert config.theme == "dark"
+    window = make_window(FakeCamera(), config=config)
+    try:
+        assert is_dark(config.theme)
+        assert window.theme_actions["dark"].isChecked()
+        assert "QMainWindow" in window.styleSheet()
+        assert window.accent_line.dark
+
+        window.theme_actions["light"].trigger()
+        assert config.theme == "light"
+        assert not is_dark(config.theme)
+        assert window.theme_actions["light"].isChecked()
+        assert not window.theme_actions["dark"].isChecked()
+        assert not window.accent_line.dark
+        assert "#2e7d4f" in window.styleSheet()  # green Start in the light theme
+
+        window.theme_actions["dark"].trigger()
+        assert config.theme == "dark" and is_dark(config.theme)
+        assert window.accent_line.dark
+    finally:
+        window.close()
+        window.deleteLater()
+
+
+def test_unknown_theme_falls_back_to_dark(qapp: QApplication) -> None:
+    from faceswap.ui.theme import is_dark
+
+    window = make_window(FakeCamera(), config=AppConfig(theme="neon"))
+    try:
+        assert is_dark("neon")
+        assert window.accent_line.dark
+        assert window.theme_actions["dark"].isChecked()
+    finally:
+        window.close()
+        window.deleteLater()

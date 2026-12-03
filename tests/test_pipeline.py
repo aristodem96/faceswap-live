@@ -463,3 +463,36 @@ def test_running_pipeline_enhances_in_own_stage_only_when_parallel() -> None:
         assert all(("enh wait" in r.timings_ms) is parallel for r in results)
         seqs = [r.seq for r in results]
         assert seqs == sorted(seqs)
+
+
+class SometimesNoFace(FakeDetector):
+    def __init__(self) -> None:
+        super().__init__()
+        self.empty = False
+
+    def detect(self, image: Any) -> list[Any]:
+        return [] if self.empty else super().detect(image)
+
+
+def test_no_face_status_after_a_short_delay() -> None:
+    from faceswap.core.pipeline import NO_FACE_STATUS
+
+    detector = SometimesNoFace()
+    pipeline = make_pipeline(ready(detector), swapper=ready(FakeSwapper()))
+    pipeline.settings = PipelineSettings(detect_faces=True, swap=True, source=make_source())
+    image = np.zeros((48, 64, 3), np.uint8)
+
+    def at(seq: int, t_s: float) -> str:
+        return pipeline.process(CapturedFrame(seq, int(t_s * 1e9), image)).status
+
+    assert at(1, 0.0) == ""
+    detector.empty = True
+    # The tracker coasts a lost face for a few frames, then the delay starts counting.
+    early = [at(seq, seq * 0.033) for seq in range(2, 12)]  # ~0.3 s without a face
+    assert all(status == "" for status in early)  # a short gap does not flash a message
+    assert at(40, 1.5) == NO_FACE_STATUS
+    detector.empty = False
+    assert at(41, 1.53) == ""
+    pipeline.settings = PipelineSettings(detect_faces=True, swap=False, source=make_source())
+    detector.empty = True
+    assert all(at(seq, seq * 0.1) == "" for seq in range(50, 70))  # only while swapping

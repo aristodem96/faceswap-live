@@ -99,6 +99,10 @@ class PipelineSettings:
     enhance_parallel: bool = False
 
 
+NO_FACE_STATUS = "No face in view: showing the camera as is"
+NO_FACE_DELAY_S = 0.5
+
+
 def enhance_strength_from_percent(percent: int) -> float:
     return float(np.clip(percent / 100.0, 0.0, 1.0))
 
@@ -256,6 +260,7 @@ class Pipeline:
         self._thread: threading.Thread | None = None
         self._pool: LatestJobPool[SwapJob] | None = None
         self._enhance_pool: LatestJobPool[EnhanceJob] | None = None
+        self._last_face_ns: int | None = None  # for the "No face in view" status
         self._presenter: Presenter | None = None
         self._publish_lock = threading.Lock()
         self._last_published = 0
@@ -320,6 +325,8 @@ class Pipeline:
                 self._finder.tracker.smoothing = settings.smooth_landmarks
                 with timed(timings, "detect"):
                     faces = self._finder.find(detector, frame.image, frame.t_capture_ns / 1e9)
+                if settings.swap and self._no_face_for(faces, frame.t_capture_ns):
+                    status = NO_FACE_STATUS
             elif (error := self._detector.error) is not None:
                 self._report(error)
                 status = "Face detector unavailable"
@@ -535,6 +542,13 @@ class Pipeline:
             self._report(error)
             return None, status or "Face enhancer unavailable"
         return None, status or "Loading face enhancer…"
+
+    def _no_face_for(self, faces: tuple[TrackedFace, ...], t_ns: int) -> bool:
+        """True once no face was seen for NO_FACE_DELAY_S (short detection gaps don't flash)."""
+        if faces or self._last_face_ns is None:
+            self._last_face_ns = t_ns
+            return False
+        return (t_ns - self._last_face_ns) / 1e9 >= NO_FACE_DELAY_S
 
     def _latent_for(self, source: SourceFace, swapper: Swapper) -> FloatArray:
         if self._latent is None or self._latent[0] is not source:

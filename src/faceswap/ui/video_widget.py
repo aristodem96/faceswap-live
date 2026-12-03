@@ -35,6 +35,11 @@ class VideoWidget(QWidget):
         font.setPointSize(12)
         font.setWeight(QFont.Weight.DemiBold)
         self._font = font
+        self._frame_color: QColor | None = None  # thin accent frame around the widget
+
+    def set_frame_color(self, color: QColor | None) -> None:
+        self._frame_color = color
+        self.update()
 
     def sizeHint(self) -> QSize:
         return QSize(960, 540)
@@ -67,7 +72,22 @@ class VideoWidget(QWidget):
         if self._image is None:
             painter.setPen(QColor(160, 160, 160))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._placeholder)
-            return
+        else:
+            self._draw_image(painter)
+        if self._frame_color is not None:
+            self._draw_frame(painter, self._frame_color)
+
+    def _draw_frame(self, painter: QPainter, color: QColor) -> None:
+        """1 px line with a faint inner glow, drawn over the picture edge."""
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for inset, alpha in ((2, 30), (1, 80), (0, 200)):
+            c = QColor(color)
+            c.setAlpha(alpha)
+            painter.setPen(QPen(c, 1))
+            painter.drawRect(self.rect().adjusted(inset, inset, -1 - inset, -1 - inset))
+
+    def _draw_image(self, painter: QPainter) -> None:
+        assert self._image is not None
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         target = self._fit_rect(self._image.size())
         painter.drawImage(target, self._image)

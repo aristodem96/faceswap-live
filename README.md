@@ -1,53 +1,106 @@
 # FaceSwap Live
 
 Real-time face swap for the MacBook webcam (Apple Silicon). Replaces your face in the live camera
-feed with a face from a photo and sends the result to a preview window, a virtual camera
-(Zoom, Google Meet, Discord via OBS Virtual Camera) or an mp4 file.
-
-> **Status:** early development — see [docs/PLAN.md](docs/PLAN.md).
+feed with a face from a photo and shows the result in a preview window, sends it to a virtual
+camera (FaceTime, Zoom, Google Meet, Discord… via OBS Virtual Camera) and records it to an mp4
+file with microphone sound.
 
 ## ⚠️ Responsible use
 - Use **only your own face** or faces of people who have given **explicit consent**.
 - Do not use this software to impersonate, deceive, harass or defraud anyone. Tell the people you
   talk to when you are using a swapped face.
-- The `inswapper_128` model and the insightface `buffalo_l` models are released for
-  **non-commercial research use only**. Check each model's license before use. This project does not
-  distribute any models.
+- The models are released for **non-commercial research use only** (insightface `buffalo_l`,
+  `inswapper_128`, GPEN); GFPGAN is Apache-2.0 with NVIDIA-licensed parts. Check each license
+  before use. This repository does not contain any models.
 
 ## Requirements
-- macOS on Apple Silicon (developed on M3 Pro)
+- macOS on Apple Silicon (developed and measured on an M3 Pro)
 - Python 3.11 (newer versions are not supported by insightface)
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`)
-- Optional: [OBS Studio](https://obsproject.com/) for the virtual camera output
+- Optional: [OBS Studio](https://obsproject.com/) 30+ for the virtual camera
+  (`brew install --cask obs`)
 
 ## Installation
 ```bash
 git clone <repo-url> faceswap-live && cd faceswap-live
-uv sync                                      # creates .venv with Python 3.11 and all dependencies
-uv run python scripts/check_env.py           # checks CoreML provider availability
-uv run python scripts/download_models.py     # downloads models into models/ (shows sizes, verifies SHA256)
+uv sync                                    # .venv with Python 3.11 and all dependencies
+uv run python scripts/check_env.py         # checks that onnxruntime has the CoreML provider
 ```
+
+### Models
+On first start the app lists the missing models (file, source, size, license) and downloads them
+**only after you click Download**. Every file is verified by SHA256. The same from a terminal:
+`uv run python scripts/download_models.py`.
+
+| Model | Size | Needed for |
+|---|---|---|
+| insightface `buffalo_l` | 289 MB | face detection, landmarks, recognition (required) |
+| `inswapper_128` | 554 MB | the face swap (required; a faster FP16 copy is built locally) |
+| GPEN-BFR-256 | 76 MB | optional face enhancer, offered when you pick it |
+| GFPGAN 1.4 | 340 MB | optional, stronger and slower enhancer |
+
+Models are stored in `models/` (not committed to git).
 
 ## Run
 ```bash
 uv run python -m faceswap
 ```
 
-### Camera permission
-On first run macOS asks for camera access for the app you launch from (Terminal, iTerm, PyCharm…).
-If the preview stays black or the camera can't be opened:
-**System Settings → Privacy & Security → Camera →** enable your terminal/IDE, then restart it.
+1. Pick the camera and press **Start**.
+2. **Add faces…** — add one or more photos (one clear, frontal face each). Click a thumbnail or
+   press **1–9** to switch faces.
+3. **Original / Swapped** (key **0**) switches between your real face and the swapped one.
+4. Press **?** in the window for all shortcuts and tips.
 
-### Virtual camera
-1. Install OBS Studio, open it once and click **Start Virtual Camera** (approve the system extension
-   when asked), then close OBS.
-2. In FaceSwap Live enable **Virtual camera**.
-3. In Zoom / Meet / Discord select **OBS Virtual Camera** (restart the app if it is not listed).
+### Settings in short
+| Setting | What it does |
+|---|---|
+| Mode: **Low latency** | ~17 fps, ~90 ms delay: lips stay in sync with your voice. Use for calls. |
+| Mode: **Smooth** | ~21 fps, ~175-270 ms delay: smoother picture, lips lag in calls. |
+| Mask: **Oval** / Face outline | Oval is the safest; the outline follows your jaw line. |
+| **Keep my mouth** | Shows your real mouth: natural speech and teeth. |
+| **Enhance** | Re-renders the face sharper. GPEN ≈ −40 % FPS, GFPGAN ≈ −70 %. Best for recordings. |
+| **Overlay** / Show faces | Debug info and face boxes in the preview only (never in the output). |
+
+The app uses a dark theme by default; **View → Appearance** switches to Light or Match System.
+Settings are saved automatically (`~/Library/Application Support/FaceSwapLive/config.json`).
+
+### Virtual camera (calls)
+1. Install OBS Studio, open it once and click **Start Virtual Camera**. Allow the extension in
+   **System Settings → General → Login Items & Extensions → Camera Extensions**, **restart the
+   Mac**, then click **Stop Virtual Camera** and quit OBS (it does not need to run).
+2. In FaceSwap Live tick **Virtual camera** and press **Start**; the overlay shows
+   `VCam 30 fps OBS Virtual Camera`.
+3. In the call app choose the camera **OBS Virtual Camera** (FaceTime: menu bar → **Video**).
+
+The virtual camera always sends 30 fps (the newest frame is repeated) without the overlay.
+
+### Recording
+**● Record** (or key **R**) records the output with sound from the default microphone into
+`~/Movies/FaceSwap Live/faceswap_<date>_<time>.mp4`; **Recordings** shows the folder, opens it in
+Finder or changes it. Picture and sound are placed by capture time, so lips are in sync in the
+file in any mode. Video is H.264 (software encoder), audio AAC.
+
+## Troubleshooting
+| Problem | Fix |
+|---|---|
+| Black preview / camera does not open | System Settings → Privacy & Security → **Camera** → enable the app you start from (Terminal, iTerm, PyCharm), restart it. |
+| Recording has no sound / "No access to the microphone" | Same place → **Microphone**. |
+| "Virtual camera is not available" | Do the OBS steps above. If OBS itself runs its virtual camera, stop it. |
+| Call app does not list OBS Virtual Camera | Restart the Mac after approving the extension, then restart the call app. |
+| **WhatsApp for Mac** shows a black picture | Not fixable here: WhatsApp accepts only `420v` cameras, OBS publishes `32BGRA` (and WhatsApp does not support virtual cameras). Use FaceTime, Zoom, Meet, Discord or Telegram. |
+| "No face in view" | Face the camera with even light; the swap pauses while no face is found. |
+| Low FPS | Enhance → Off, Mode → Smooth, close other GPU-heavy apps. |
+
+> Don't change the recorder to Apple's hardware encoders (`h264_videotoolbox`, `hvc1`): a hardware
+> HEVC test crashed macOS on the development machine (see DECISIONS D40).
 
 ## Development
 ```bash
-uv run pytest -q
+uv run pytest -q                                    # headless; real-model tests run if models exist
 uv run ruff format . && uv run ruff check --fix .
 uv run mypy src
+uv run python scripts/benchmark.py --seconds 20     # FPS / latency on a synthetic camera
 ```
-Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · Decisions: [docs/DECISIONS.md](docs/DECISIONS.md)
+Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · Decisions:
+[docs/DECISIONS.md](docs/DECISIONS.md) · Plan: [docs/PLAN.md](docs/PLAN.md)

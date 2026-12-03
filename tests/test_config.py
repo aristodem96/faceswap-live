@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from faceswap.config import AppConfig, default_config_path
+from faceswap.config import AppConfig, ConfigAutosaver, default_config_path
 
 
 def test_roundtrip(tmp_path: Path) -> None:
@@ -67,3 +67,24 @@ def test_gallery_paths_migrates_single_source() -> None:
     assert AppConfig(source_path="/me.png").gallery_paths() == ["/me.png"]
     both = AppConfig(source_path="/b.png", source_paths=["/a.png", "/b.png"])
     assert both.gallery_paths() == ["/a.png", "/b.png"]
+
+
+def test_autosaver_writes_only_after_a_change(tmp_path: Path) -> None:
+    path = tmp_path / "cfg" / "config.json"
+    config = AppConfig()
+    saver = ConfigAutosaver(config, path)
+    assert not saver.maybe_save() and not path.exists()  # nothing changed yet
+    config.enhance_strength = 40
+    assert saver.maybe_save() and AppConfig.load(path).enhance_strength == 40
+    assert not saver.maybe_save() and saver.save_count == 1
+    config.source_paths.append("/x/me.jpg")  # in-place list change is noticed too
+    assert saver.maybe_save() and AppConfig.load(path).source_paths == ["/x/me.jpg"]
+
+
+def test_autosaver_survives_unwritable_path(tmp_path: Path) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    config = AppConfig()
+    saver = ConfigAutosaver(config, blocker / "config.json")
+    config.enhance_strength = 10
+    assert saver.maybe_save() is False  # logged, no exception

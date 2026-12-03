@@ -15,7 +15,7 @@ import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
@@ -50,7 +50,12 @@ class Detector(Protocol):
 
 
 class FaceDetector:
-    """Wraps insightface FaceAnalysis restricted to the detection module."""
+    """insightface SCRFD (`det_10g.onnx`) loaded directly through `model_zoo` (DECISIONS D42).
+
+    `FaceAnalysis(allowed_modules=["detection"])` first creates CoreML sessions for every model in
+    buffalo_l and only then drops the unneeded ones (~1.8 s); loading the one file takes ~0.05 s
+    with the same session setup. Falls back to FaceAnalysis if insightface's internals change.
+    """
 
     def __init__(
         self,
@@ -65,20 +70,14 @@ class FaceDetector:
             raise ValueError(f"det_size must be a positive multiple of 32, got {det_size}")
         require_files(model_dir, [DETECTION_MODEL])
         import_insightface()
-        from insightface.app import FaceAnalysis  # heavy import, keep it local
 
         t0 = time.perf_counter()
         try:
-            # Passing an existing directory as `name` disables auto-download (DECISIONS D10).
-            app = FaceAnalysis(
-                name=str(model_dir), allowed_modules=["detection"], providers=list(providers)
-            )
-            app.prepare(ctx_id=0, det_size=(det_size, det_size), det_thresh=det_thresh)
+            self._model = _load_scrfd(model_dir, det_size, det_thresh, providers)
         except Exception as exc:
             raise ModelLoadError(
                 f"Cannot initialize face detector from {model_dir}: {exc}"
             ) from exc
-        self._model = app.det_model
         self._max_faces = max_faces
         self.det_size = det_size
         self.providers: list[str] = list(self._model.session.get_providers())
@@ -106,6 +105,35 @@ class FaceDetector:
                 )
             )
         return faces
+
+
+def _load_scrfd(
+    model_dir: Path, det_size: int, det_thresh: float, providers: tuple[Provider, ...]
+) -> Any:
+    """The detection model only. Uses the same CoreML session setup FaceAnalysis applies (a
+    fixed main input size; dynamic SCRFD sessions are unsafe on CoreML, see insightface)."""
+    try:
+        from insightface import model_zoo
+        from insightface.app.face_analysis import _default_coreml_detector_input_size
+    except ImportError:  # insightface internals changed: the slower, public way
+        from insightface.app import FaceAnalysis
+
+        # Passing an existing directory as `name` disables auto-download (DECISIONS D10).
+        app = FaceAnalysis(
+            name=str(model_dir), allowed_modules=["detection"], providers=list(providers)
+        )
+        app.prepare(ctx_id=0, det_size=(det_size, det_size), det_thresh=det_thresh)
+        return app.det_model
+    kwargs: dict[str, Any] = {"providers": list(providers)}
+    first = providers[0] if providers else ""
+    if (first[0] if isinstance(first, tuple) else first) == "CoreMLExecutionProvider":
+        kwargs["_coreml_detector_input_size"] = _default_coreml_detector_input_size()
+    # An existing file path: get_model never downloads (download=False is the default).
+    model = model_zoo.get_model(str(model_dir / DETECTION_MODEL), **kwargs)
+    if model is None or getattr(model, "taskname", "") != "detection":
+        raise ModelLoadError(f"{DETECTION_MODEL} is not a face detection model")
+    model.prepare(0, input_size=(det_size, det_size), det_thresh=det_thresh)
+    return model
 
 
 DETECTOR_DEVICES = ("ane", "gpu", "cpu")

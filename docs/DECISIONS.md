@@ -400,3 +400,34 @@ approved by the user); (b) the `ffmpeg` CLI fed by a pipe (big Homebrew install,
 - Known wart: opencv-python and PyAV each ship `libavdevice`, so macOS logs duplicate ObjC classes
   (`AVFFrameReceiver`). They belong to FFmpeg's avfoundation *input* device, which we never use
   (camera = OpenCV videoio, mic = PortAudio), so it is harmless here.
+
+### D41. Settings are saved shortly after every change, not only on exit (2026-12-03)
+A kernel panic (D40) showed that settings saved only on a clean exit get lost on a crash. The UI
+changes `AppConfig` fields from many handlers, so instead of hooking each, `config.ConfigAutosaver`
+compares `to_dict()` with the last saved state every 2 s (QTimer in `app.py`) and writes atomically
+only when something changed, plus once on exit. Cost: a dict comparison every 2 s. Also in the
+M10 error pass: "No face in view" status after 0.5 s without a face while swapping (overlay and
+status bar; tracker coasting keeps short gaps silent), and a recording that fails mid-way (disk
+full) stops at once with a message instead of on the next click.
+
+### D42. Load the SCRFD detector directly, not through FaceAnalysis (2026-12-03)
+`FaceAnalysis(allowed_modules=["detection"])` creates sessions for all five buffalo_l models and
+then discards four (~1.8 s per detector, and the app loads up to two detectors). `detector.
+_load_scrfd` calls `model_zoo.get_model(det_10g.onnx)` with the same CoreML setting FaceAnalysis
+applies (`_default_coreml_detector_input_size`, a private insightface helper) and `prepare()`.
+Measured: init 1.8 s → 0.64 s (ANE) / 0.17 s (GPU); same 11 ms detect, same faces, CoreML
+provider. If the private helper disappears in a future insightface, it falls back to FaceAnalysis.
+No download risk: a path to an existing file is passed.
+
+### D43. Dark theme with an electric-blue accent by default (2026-12-03)
+User request: a dark look like macOS Dark Mode, default on, with a light electric-blue accent.
+Options: (a) a full custom style sheet (Fusion + QSS) — total control, but combos, checkboxes and
+sliders stop looking native; (b) ask Qt for the macOS dark appearance
+(`QStyleHints.setColorScheme(Qt.ColorScheme.Dark)`, Qt 6.8+) and style only our own buttons.
+Chose (b): every native control, menu and dialog is real macOS Dark Mode, independent of the system
+setting. On top (`ui/theme.py`): window `#15171c`, push/tool buttons dark with a dimmed blue outline
+that lights up on hover, Start electric blue (red while running), a glowing blue line above the
+video, a thin blue frame around it, Swapped in blue. View → Appearance: Dark (default) / Light /
+Match System, saved as `AppConfig.theme`; the light theme keeps the previous look (green Start).
+`is_dark(theme)` resolves from the chosen theme (only "system" asks macOS), so tests on the
+offscreen platform, which ignores the scheme request, behave the same.

@@ -56,6 +56,8 @@ class AppConfig:
     # Recording (M9): "" = ~/Movies/FaceSwap Live; sound from the default microphone.
     recordings_dir: str = ""
     record_audio: bool = True
+    # Appearance (M10): dark | light | system (ui.theme, DECISIONS D43).
+    theme: str = "dark"
     models_dir: str = ""  # empty = <project>/models
 
     @classmethod
@@ -117,3 +119,33 @@ class AppConfig:
         except BaseException:
             Path(tmp_name).unlink(missing_ok=True)
             raise
+
+
+class ConfigAutosaver:
+    """Saves the config when it differs from the last saved state (M10, DECISIONS D41).
+
+    The UI changes `AppConfig` fields directly from many handlers; instead of hooking each one,
+    the app calls `maybe_save()` from a timer every ~2 s and once more on exit. Comparing two
+    small dicts is cheap; the file is written only after a change, so a crash loses at most a
+    couple of seconds of settings.
+    """
+
+    def __init__(self, config: AppConfig, path: Path) -> None:
+        self.config = config
+        self.path = path
+        self._saved = config.to_dict()
+        self.save_count = 0
+
+    def maybe_save(self) -> bool:
+        """Write if changed since the last save. True if written. Never raises."""
+        current = self.config.to_dict()
+        if current == self._saved:
+            return False
+        try:
+            self.config.save(self.path)
+        except OSError as exc:
+            logger.warning("Could not save config to %s: %s", self.path, exc)
+            return False
+        self._saved = current
+        self.save_count += 1
+        return True

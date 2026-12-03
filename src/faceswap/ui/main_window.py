@@ -14,9 +14,12 @@ import numpy as np
 from numpy.typing import NDArray
 from PySide6.QtCore import QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
     QCloseEvent,
     QColor,
     QDesktopServices,
+    QGuiApplication,
     QIcon,
     QKeySequence,
     QPainter,
@@ -75,6 +78,15 @@ from faceswap.ui.download_dialog import confirm_download, download_models
 from faceswap.ui.overlay import format_overlay
 from faceswap.ui.source_gallery import SourceGalleryWidget
 from faceswap.ui.swap_switch import SwapSwitch
+from faceswap.ui.theme import (
+    ELECTRIC_BLUE,
+    THEMES,
+    GlowLine,
+    apply_theme,
+    is_dark,
+    swap_switch_style,
+    window_style,
+)
 from faceswap.ui.video_widget import VideoWidget
 from faceswap.utils.fps import FpsMeter
 
@@ -83,33 +95,22 @@ logger = logging.getLogger(__name__)
 MOUTH_SIZE_RANGE = (100, 250)  # % of the lip contour (core.mouth_mask.SIZE_RANGE)
 MOUTH_BLUR_RANGE = (0, 50)  # % of the mouth width (core.mouth_mask.FEATHER_RANGE)
 ENHANCE_STRENGTH_RANGE = (0, 100)  # % of the enhanced face blended in
-START_BUTTON_STYLE = """
-QPushButton#start { padding: 6px 22px; border-radius: 8px; border: none; font-weight: bold;
-                    font-size: 14px; color: white; background: #2e7d4f; }
-QPushButton#start:hover { background: #379660; }
-QPushButton#start:pressed { background: #25663f; }
-QPushButton#start[running="true"] { background: #b23b3b; }
-QPushButton#start[running="true"]:hover { background: #c74545; }
-QPushButton#start[running="true"]:pressed { background: #8f2f2f; }
-QPushButton#start:disabled { background: #3a3a3a; color: #777; }
-"""
-# Same shape as Start; idle = light with a red dot, recording = red with a white square + timer.
-RECORD_BUTTON_STYLE = """
-QPushButton#record { padding: 6px 18px; border-radius: 8px; font-weight: bold; font-size: 14px;
-                     color: #333; background: #ffffff; border: 1px solid #c8c8c8;
-                     min-width: 92px; }
-QPushButton#record:hover { background: #f4f4f4; }
-QPushButton#record:pressed { background: #e6e6e6; }
-QPushButton#record[recording="true"] { color: white; background: #b23b3b; border: none; }
-QPushButton#record[recording="true"]:hover { background: #c74545; }
-QPushButton#record[recording="true"]:pressed { background: #8f2f2f; }
-QPushButton#record:disabled { color: #999; background: #eeeeee; border: 1px solid #dddddd; }
-QPushButton#recordings { padding: 6px 14px; border-radius: 8px; font-size: 14px; color: #333;
-                         background: #ffffff; border: 1px solid #c8c8c8; }
-QPushButton#recordings:hover { background: #f4f4f4; }
-QPushButton#recordings:pressed { background: #e6e6e6; }
-QPushButton#recordings::menu-indicator { image: none; width: 0px; }
-"""
+
+
+HELP_TEXT = """Keyboard shortcuts (click the video first if a text field has focus):
+  1-9      switch to face 1-9 of the gallery
+  0        Original ↔ Swapped (your real face / the selected face)
+  R        start / stop recording (while the camera runs)
+
+Tips
+  • Calls: Mode "Low latency" keeps lips in sync with your voice; Enhance "Off" gives
+    the most FPS. Pick "OBS Virtual Camera" as the camera in the call app.
+  • Recordings: picture and sound stay in sync in the file in any mode, so "Smooth" and an
+    enhancer are fine there.
+  • Mask "Oval" is the safest; "Face outline" follows your jaw line.
+  • "Keep my mouth" shows your real mouth: more natural speech and teeth.
+
+Use only your own face or faces of people who agreed. The swap model is for non-commercial use."""
 
 
 def record_icon(recording: bool, size: int = 14) -> QIcon:
@@ -228,6 +229,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("FaceSwap Live")
         self.config = config
+        apply_theme(config.theme)  # before any widget is built (D43)
         self._probe = probe
         self._session_factory = session_factory
         self._access_check = access_check
@@ -238,6 +240,7 @@ class MainWindow(QMainWindow):
         self._vcam: FrameSink | None = None  # open only while a session runs and it is enabled
         self._recorder_factory = recorder_factory
         self._recorder: RecorderLike | None = None
+        self._last_result_status = ""
         self._record_timer = QTimer(self)
         self._record_timer.setInterval(500)
         self._record_timer.timeout.connect(self._update_record_button)
@@ -277,12 +280,13 @@ class MainWindow(QMainWindow):
         self.camera_combo.setMinimumWidth(280)
         self.camera_combo.currentIndexChanged.connect(self._on_camera_selected)
         self.refresh_button = QToolButton()
-        self.refresh_button.setText("⟳")
+        self.refresh_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload)
+        )
         self.refresh_button.setToolTip("Search for cameras again")
         self.refresh_button.clicked.connect(self.refresh_cameras)
         self.start_button = QPushButton("Start")
         self.start_button.setObjectName("start")
-        self.start_button.setStyleSheet(START_BUTTON_STYLE)
         self.start_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.start_button.setEnabled(False)
         self.start_button.clicked.connect(self.toggle_session)
@@ -296,7 +300,6 @@ class MainWindow(QMainWindow):
         self.vcam_checkbox.toggled.connect(self._on_vcam_toggled)
         self.record_button = QPushButton("Record")
         self.record_button.setObjectName("record")
-        self.record_button.setStyleSheet(RECORD_BUTTON_STYLE)
         self.record_button.setEnabled(False)  # only while the camera runs
         self.record_button.clicked.connect(self.toggle_recording)
         self.record_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -304,7 +307,6 @@ class MainWindow(QMainWindow):
         # Same look as Record; a click opens a small menu: current folder, Show in Finder, Change.
         self.record_folder_button = QPushButton("Recordings")
         self.record_folder_button.setObjectName("recordings")
-        self.record_folder_button.setStyleSheet(RECORD_BUTTON_STYLE)
         self.record_folder_button.setIcon(
             self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
         )
@@ -343,6 +345,15 @@ class MainWindow(QMainWindow):
         for slot in range(HOTKEY_SLOTS):
             QShortcut(QKeySequence(str(slot + 1)), self, partial(self._on_source_hotkey, slot))
         QShortcut(QKeySequence("0"), self, self._toggle_swap)
+        QShortcut(QKeySequence("R"), self, self._record_hotkey)
+        self.help_button = QToolButton()
+        self.help_button.setText("?")
+        self.help_button.setToolTip("Keyboard shortcuts and tips")
+        self.help_button.clicked.connect(self.show_help)
+        self.accent_line = GlowLine()
+        self._build_appearance_menu()
+        self._restyle()
+        QGuiApplication.styleHints().colorSchemeChanged.connect(self._restyle)
         self.model_combo = QComboBox()
         self.model_combo.setToolTip("Face swap model (only models found in the models folder)")
         self._fill_model_combo()
@@ -381,6 +392,11 @@ class MainWindow(QMainWindow):
         self.mouth_blur_slider.valueChanged.connect(self._on_mouth_blur_changed)
         self._update_mouth_controls()
         self.enhance_combo = QComboBox()
+        # Fit "GPEN 256" etc., not the longest "(download 340 MB)" item.
+        self.enhance_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.enhance_combo.setMinimumContentsLength(12)
         self.enhance_combo.setToolTip(
             "Face enhancer: re-renders the swapped face sharper (eyes, skin, teeth). "
             "Costs FPS: see 'enhance' in the overlay."
@@ -409,6 +425,7 @@ class MainWindow(QMainWindow):
         controls.addStretch(1)
         controls.addWidget(self.boxes_checkbox)
         controls.addWidget(self.overlay_checkbox)
+        controls.addWidget(self.help_button)
 
         gallery_row = QHBoxLayout()
         gallery_buttons = QVBoxLayout()
@@ -448,6 +465,7 @@ class MainWindow(QMainWindow):
         root.addLayout(gallery_row)
         root.addLayout(source_row)
         root.addLayout(mouth_row)
+        root.addWidget(self.accent_line)
         root.addWidget(self.video, stretch=1)
         central = QWidget()
         central.setLayout(root)
@@ -911,6 +929,9 @@ class MainWindow(QMainWindow):
 
     def _update_record_button(self) -> None:
         recorder = self._recorder
+        if recorder is not None and recorder.error is not None:
+            self._stop_recording()  # e.g. disk full: stop now and say so, not at the next click
+            return
         if recorder is None:
             self.record_button.setText("Record")
         else:
@@ -1002,6 +1023,7 @@ class MainWindow(QMainWindow):
         if result is None:
             return
         self._display_fps.tick()
+        self._show_result_status(result.status)
         self.video.set_faces(result.faces if self.boxes_checkbox.isChecked() else ())
         if self.overlay_checkbox.isChecked():
             latency_ms = (time.perf_counter_ns() - result.t_capture_ns) / 1e6
@@ -1015,6 +1037,18 @@ class MainWindow(QMainWindow):
         self.video.set_frame(result.image)  # triggers the repaint
 
     # ------------------------------------------------------------------ misc
+
+    def _show_result_status(self, status: str) -> None:
+        """Pipeline notes ("No face in view", "Loading…") in the status bar, only on change and
+        without wiping unrelated messages (e.g. "Saved <file>")."""
+        if status == self._last_result_status:
+            return
+        bar = self.statusBar()
+        if status:
+            bar.showMessage(status)
+        elif bar.currentMessage() == self._last_result_status:
+            bar.clearMessage()
+        self._last_result_status = status
 
     def _on_overlay_toggled(self, checked: bool) -> None:
         self.config.show_overlay = checked
@@ -1039,6 +1073,42 @@ class MainWindow(QMainWindow):
         self.config.swap_enabled = checked
         if self._session is not None:
             self._session.update_settings(self._pipeline_settings())
+
+    def _record_hotkey(self) -> None:
+        if self.record_button.isEnabled():
+            self.toggle_recording()
+
+    def show_help(self) -> None:
+        QMessageBox.information(self, "Shortcuts and tips", HELP_TEXT)
+
+    # ------------------------------------------------------------------ appearance (D43)
+
+    def _build_appearance_menu(self) -> None:
+        """View → Appearance: Dark (default) / Light / Match System, in the macOS menu bar."""
+        menu = self.menuBar().addMenu("View").addMenu("Appearance")
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        self.theme_actions: dict[str, QAction] = {}
+        current = self.config.theme if self.config.theme in dict(THEMES) else THEMES[0][0]
+        for theme_id, label in THEMES:
+            action = QAction(label, self, checkable=True)
+            action.setChecked(theme_id == current)
+            action.triggered.connect(partial(self.set_theme, theme_id))
+            group.addAction(action)
+            menu.addAction(action)
+            self.theme_actions[theme_id] = action
+
+    def set_theme(self, theme: str) -> None:
+        self.config.theme = theme
+        apply_theme(theme)
+        self._restyle()  # colorSchemeChanged may not fire if the scheme stays the same
+
+    def _restyle(self, *_args: object) -> None:
+        dark = is_dark(self.config.theme)
+        self.setStyleSheet(window_style(dark))
+        self.swap_button.setStyleSheet(swap_switch_style(dark))
+        self.accent_line.set_dark(dark)
+        self.video.set_frame_color(QColor(ELECTRIC_BLUE) if dark else None)
 
     def _toggle_swap(self) -> None:
         if self.swap_button.isEnabled():

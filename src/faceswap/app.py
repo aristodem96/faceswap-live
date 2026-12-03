@@ -7,7 +7,7 @@ import logging
 import sys
 
 from faceswap import __version__
-from faceswap.config import AppConfig, default_config_path
+from faceswap.config import AppConfig, ConfigAutosaver, default_config_path
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Heavy imports after arg parsing, so `--version` / `--help` stay instant.
     import cv2
+    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
     from faceswap.ui.main_window import MainWindow
@@ -49,10 +50,12 @@ def main(argv: list[str] | None = None) -> int:
     window = MainWindow(config)
     window.resize(1100, 720)
     window.show()
+    # Save settings shortly after any change, not only on a clean exit (D41).
+    autosaver = ConfigAutosaver(config, config_path)
+    timer = QTimer()
+    timer.timeout.connect(autosaver.maybe_save)
+    timer.start(2000)
     exit_code = app.exec()
-
-    try:
-        config.save(config_path)
-    except OSError as exc:
-        logger.warning("Could not save config to %s: %s", config_path, exc)
+    timer.stop()
+    autosaver.maybe_save()
     return exit_code

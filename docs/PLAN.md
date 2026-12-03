@@ -93,10 +93,11 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Verify playback in QuickTime (user: sound present, lips in sync)
 
 ## M10 — Polish
-- [ ] `AppConfig` persisted to JSON between runs (load on start, save on change/exit)
-- [ ] Error handling pass: no camera, no permission, no model, no face, OBS missing
-- [ ] UI polish: layout, tooltips, status bar, shortcuts help
-- [ ] README: install, models, permissions, usage, troubleshooting, license/consent
+- [x] `AppConfig` persisted to JSON between runs (load on start, save on change/exit) (D41)
+- [x] Error handling pass: no camera, no permission, no model, no face, OBS missing, recording errors
+- [x] UI polish: layout, tooltips, status bar, shortcuts help (? button, R = record)
+- [x] Dark theme with an electric-blue accent by default; View → Appearance (D43)
+- [x] README: install, models, permissions, usage, troubleshooting, license/consent
 
 ## Known issues
 - `opencv-python` (full) is used, not headless: insightface 2.1 depends on it (D9).
@@ -110,8 +111,8 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
   capture->processed 93 ms. inswapper FP32 on CoreML GPU is the bottleneck → M4.
 - M4 synthetic benchmark (`scripts/benchmark.py`, 1 face, 1280x720@30): low latency 17.0 fps,
   latency p50 87 ms; smooth (`--ane-worker --detector gpu`) 23.5 fps, presenter delay ~180 ms.
-- insightface `FaceAnalysis` creates CoreML sessions for every model in buffalo_l before ignoring
-  them (~1 s of startup); load det_10g via `model_zoo.get_model` instead (M10).
+- ~~insightface `FaceAnalysis` creates CoreML sessions for every model in buffalo_l before ignoring
+  them~~ — fixed in M10: det_10g loads directly via `model_zoo.get_model` (1.8 s → 0.05-0.6 s, D42).
 - All face alignment (live frames and source photos) is `core/align.py`; the scikit-image
   FutureWarning from insightface's `estimate_norm` is gone (D21).
 - OpenCV prints a harmless "out device of bound" line to stderr when probing; it bypasses

@@ -10,15 +10,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-_STYLE = """
-QPushButton { padding: 5px 14px; border: 1px solid #777; background: #3a3a3a; color: #ccc; }
-QPushButton#original { border-top-left-radius: 6px; border-bottom-left-radius: 6px; }
-QPushButton#swapped { border-top-right-radius: 6px; border-bottom-right-radius: 6px;
-                      border-left: none; }
-QPushButton#original:checked { background: #5a5a5a; color: white; font-weight: bold; }
-QPushButton#swapped:checked { background: #2e7d4f; color: white; font-weight: bold; }
-QPushButton:disabled { color: #777; background: #2c2c2c; }
-"""
+from faceswap.ui.theme import swap_switch_style
 
 
 class SwapSwitch(QWidget):
@@ -36,7 +28,7 @@ class SwapSwitch(QWidget):
         for button, value in ((self.original_button, False), (self.swapped_button, True)):
             button.setCheckable(True)
             button.clicked.connect(lambda _=False, v=value: self.setChecked(v))
-        self.setStyleSheet(_STYLE)
+        self.setStyleSheet(swap_switch_style(dark=True))  # the window re-styles on theme change
 
         segments = QHBoxLayout()
         segments.setSpacing(0)
