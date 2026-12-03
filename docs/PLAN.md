@@ -83,9 +83,9 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Visual check: enhancer quality/strength, FPS, download dialog
 
 ## M8 — Virtual camera
-- [ ] `output/virtual_cam.py`: pyvirtualcam sink on its own thread, RGB conversion, fixed FPS
-- [ ] Detect missing OBS Virtual Camera → clear message with install/enable steps
-- [ ] Verify in Zoom / Google Meet / Discord (user)
+- [x] `output/virtual_cam.py`: pyvirtualcam sink on its own thread, BGR (no conversion needed), fixed FPS
+- [x] Detect missing OBS Virtual Camera → clear message with install/enable steps
+- [x] Verify in a call app (user): FaceTime ✓; WhatsApp for Mac shows black — not supported (D39)
 
 ## M9 — Recording
 - [ ] `output/recorder.py`: mp4 via `cv2.VideoWriter` on its own thread, bounded buffer

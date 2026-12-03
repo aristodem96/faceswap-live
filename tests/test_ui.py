@@ -34,6 +34,16 @@ def qapp() -> Iterator[QApplication]:
     yield app
 
 
+@pytest.fixture(autouse=True)
+def no_modal_boxes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A real modal QMessageBox would block a headless run forever; tests that check messages
+    patch `warning` themselves (later patches win)."""
+    from PySide6.QtWidgets import QMessageBox
+
+    for name in ("warning", "critical", "information"):
+        monkeypatch.setattr(QMessageBox, name, lambda *a, **k: QMessageBox.StandardButton.Ok)
+
+
 def process_until(app: QApplication, predicate: Callable[[], bool], timeout_s: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -53,6 +63,7 @@ def make_window(
     detector: LazyModel[Detector] | None = None,
     swapper: LazyModel[Any] | None = None,
     config: AppConfig | None = None,
+    vcam_factory: Callable[[int, int], Any] | None = None,
 ) -> MainWindow:
     def request() -> CameraAccess:
         if requests is not None:
@@ -74,6 +85,7 @@ def make_window(
         detector=detector or LazyModel("det", FakeDetector),
         swapper=swapper or LazyModel("sw", FakeSwapper),
         embedder=LazyModel("emb", FakeEmbedder),
+        **({"vcam_factory": vcam_factory} if vcam_factory is not None else {}),
     )
 
 
@@ -462,7 +474,81 @@ def test_enhancer_not_downloaded_asks_first(
     assert window.enhance_combo.currentData() == "gpen_bfr_256"
     assert "download" not in window.enhance_combo.currentText()
     assert window.enhance_slider.isEnabled()
-    assert window._pipeline_settings().enhancer is not None
+    lazy = window._pipeline_settings().enhancer
+    assert lazy is not None
+    # Let the (failing) background load finish here, not during a later test.
+    assert lazy.wait(10) is None
+    process_until(qapp, lambda: False, 0.05)
+    window.close()
     window.enhance_slider.setValue(40)
     assert window._pipeline_settings().enhance_strength == 0.4
+    window.close()
+
+
+class FakeSink:
+    def __init__(self, width: int, height: int, fail: bool = False) -> None:
+        self.size = (width, height)
+        self.fail = fail
+        self.device = "Fake Virtual Camera"
+        self.error: str | None = None
+        self.frames_sent = 0
+        self.frames: list[Any] = []
+        self.started = self.stopped = False
+
+    def start(self) -> None:
+        from faceswap.output.virtual_cam import VirtualCamError
+
+        if self.fail:
+            raise VirtualCamError("Virtual camera is not available. Install OBS")
+        self.started = True
+
+    def submit(self, frame: Any) -> None:
+        self.frames.append(frame)
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+def test_virtual_camera_gets_frames_while_running(qapp: QApplication) -> None:
+    sinks: list[FakeSink] = []
+
+    def factory(w: int, h: int) -> FakeSink:
+        sinks.append(FakeSink(w, h))
+        return sinks[-1]
+
+    window = make_window(FakeCamera(fps=100), vcam_factory=factory)
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.vcam_checkbox.setChecked(True)  # not running yet: nothing opened
+    assert sinks == [] and window.config.virtual_camera
+    window.start_session()
+    assert len(sinks) == 1 and sinks[0].started and sinks[0].size == (1280, 720)
+    assert process_until(qapp, lambda: len(sinks[0].frames) > 2)
+    assert process_until(qapp, lambda: any("VCam" in line for line in window.video._overlay))
+    window.vcam_checkbox.setChecked(False)  # off while running
+    assert sinks[0].stopped
+    window.vcam_checkbox.setChecked(True)  # on again while running: a new sink
+    assert len(sinks) == 2 and sinks[1].started
+    window.stop_session()
+    assert sinks[1].stopped
+    window.close()
+
+
+def test_virtual_camera_missing_obs_shows_message_and_unchecks(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    window = make_window(
+        FakeCamera(fps=100),
+        config=AppConfig(virtual_camera=True),
+        vcam_factory=lambda w, h: FakeSink(w, h, fail=True),
+    )
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.start_session()
+    assert window.is_running  # the camera keeps working
+    assert any("OBS" in text for text in shown)
+    assert not window.vcam_checkbox.isChecked() and not window.config.virtual_camera
+    window.stop_session()
     window.close()

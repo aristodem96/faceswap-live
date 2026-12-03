@@ -354,3 +354,27 @@ the jaw/cheek part of the outline is unchanged and only the forehead corners go.
 switched to the ellipse only above the eyes left a visible kink at the far temple; one ellipse
 gives a smooth edge. Also `MASK_SHAPES` now lists oval first, so an unknown saved shape falls back
 to oval (the default since D34).
+
+### D38. Virtual camera: fixed 30 fps, newest frame re-sent, fed from the result callback (2026-12-03)
+`output/virtual_cam.VirtualCamSink` wraps `pyvirtualcam.Camera(fmt=BGR)` (pyvirtualcam 0.15 takes
+BGR, no conversion in our code) on its own thread. The swap delivers 12-23 fps with jitter; call
+apps expect a steady stream, so the sink sends at 30 fps and repeats the newest frame until a newer
+one arrives (black before the first one). Hand-off is a `LatestSlot`: stale frames replaced, never
+queued. Frames are fed from the window's `on_result` callback (pipeline thread) rather than from
+`LiveSession`, so the "Virtual camera" checkbox can switch the sink on/off mid-session without a
+restart; the sink lives only while a session runs. Only the clean processed image is sent (overlay
+and face boxes are painted by the preview widget). A missing / busy OBS Virtual Camera raises
+`VirtualCamError` with steps; the app keeps running and unticks the box. OBS Studio 33.0.3 was
+installed via Homebrew with the user's permission (2026-12-03).
+
+### D39. WhatsApp for Mac cannot use the OBS Virtual Camera (2026-12-03)
+User test: FaceTime shows the virtual camera picture; WhatsApp for Mac lists "OBS Virtual Camera"
+but the self-view stays black. Our side verified: an AVFoundation client (OpenCV) reads live
+swapped frames from the device (1920x1080, OBS scales). Cause, per a Sep 2026 report
+(github.com/kortexa-ai/aicamera/issues/71): WhatsApp for Mac (Catalyst) fails on camera
+extensions that publish `32BGRA` source formats — which is what OBS publishes — and works with
+`420v`; WhatsApp also states virtual devices are unsupported on desktop. The published format is
+fixed inside OBS's camera extension, not settable from pyvirtualcam. Options: use FaceTime / Zoom /
+Meet / Discord / Telegram (chosen); a third-party 420v virtual camera (unverified); our own CMIO
+camera extension (Swift + Developer ID signing, out of scope — revisit after M10 if needed).
+Not recommended: stripping WhatsApp's code signature (forum workaround).

@@ -47,8 +47,9 @@ Inside processing (M4, D23–D25):
   signal (queued connection) carrying only a notification; the UI then reads the latest result.
   Repaints never queue up — at most one pending.
 - **Output thread** (`output/`): sinks for virtual camera and recorder, so a slow sink never stalls
-  processing. Virtual cam drops frames if late; recorder keeps a small bounded buffer (frames dropped
-  and counted if exceeded).
+  processing. The window's result callback (pipeline thread) hands each frame to the active sink
+  via a latest-frame slot. The virtual camera thread sends at a fixed 30 fps, re-sending the newest
+  frame (D38); recorder keeps a small bounded buffer (frames dropped and counted if exceeded).
 - All threads are started/stopped by a single `Pipeline`/`App` controller; stop = set event → join
   with timeout → release devices.
 
@@ -113,7 +114,9 @@ Inside processing (M4, D23–D25):
   local inswapper FP16 build; used by the app's download dialog and `scripts/download_models.py`
   (D32).
 - `core/pipeline.py` — `Pipeline` (processing thread, SwapJob, publish in order), `Presenter`.
-- `output/virtual_cam.py`, `output/recorder.py` — sinks implementing a small `FrameSink` protocol.
+- `output/virtual_cam.py` — `VirtualCamSink` (OBS Virtual Camera via pyvirtualcam, BGR, fixed
+  30 fps, `VirtualCamError` with how-to-fix hints); `output/recorder.py` (M9). Both match the
+  window's small `FrameSink` protocol (start / submit / stop).
 - `ui/download_dialog.py` (confirm + progress), `ui/swap_switch.py` (Original | Swapped),
 - `ui/main_window.py`, `ui/source_gallery.py` (thumbnail strip), `ui/video_widget.py`,
   `ui/overlay.py`, `ui/bridge.py` — Qt only, no processing logic.

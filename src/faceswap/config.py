@@ -51,6 +51,8 @@ class AppConfig:
     # Face enhancer (M7): "off" or core.enhancer.ENHANCERS id; blend strength in %.
     enhancer: str = "off"
     enhance_strength: int = 70
+    # Virtual camera (M8): send the output to OBS Virtual Camera while the camera runs.
+    virtual_camera: bool = False
     models_dir: str = ""  # empty = <project>/models
 
     @classmethod

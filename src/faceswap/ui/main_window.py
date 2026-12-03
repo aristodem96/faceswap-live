@@ -10,6 +10,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
+import numpy as np
+from numpy.typing import NDArray
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -49,6 +51,7 @@ from faceswap.core.session import LiveSession, SessionStats
 from faceswap.core.source_faces import Embedder, SourceFace, load_source_face
 from faceswap.core.source_gallery import HOTKEY_SLOTS, SourceGallery
 from faceswap.core.swapper import Swapper
+from faceswap.output.virtual_cam import VirtualCamError, VirtualCamSink
 from faceswap.ui.bridge import CoreBridge
 from faceswap.ui.download_dialog import confirm_download, download_models
 from faceswap.ui.overlay import format_overlay
@@ -106,6 +109,25 @@ class SessionFactory(Protocol):
     ) -> Session: ...
 
 
+class FrameSink(Protocol):
+    """What the window needs from the virtual camera (VirtualCamSink, or a fake in tests)."""
+
+    device: str
+    error: str | None
+    frames_sent: int
+
+    def start(self) -> None: ...
+    def submit(self, frame: NDArray[np.uint8]) -> None: ...
+    def stop(self) -> None: ...
+
+
+VCAM_FPS = 30.0  # steady output rate for call apps; frames are repeated in between (D38)
+
+
+def default_vcam_factory(width: int, height: int) -> FrameSink:
+    return VirtualCamSink(width, height, VCAM_FPS)
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -118,6 +140,7 @@ class MainWindow(QMainWindow):
         detector: LazyModel[Detector] | None = None,
         swapper: LazyModel[Swapper] | None = None,
         embedder: LazyModel[Embedder] | None = None,
+        vcam_factory: Callable[[int, int], FrameSink] = default_vcam_factory,
     ) -> None:
         super().__init__()
         self.setWindowTitle("FaceSwap Live")
@@ -128,6 +151,8 @@ class MainWindow(QMainWindow):
         self._access_request = access_request
         self._session: Session | None = None
         self._session_id = 0
+        self._vcam_factory = vcam_factory
+        self._vcam: FrameSink | None = None  # open only while a session runs and it is enabled
         self._display_fps = FpsMeter()
         # Models are shared across sessions and load in the background (CoreML init takes
         # seconds), so they are usually ready by the time the user presses Start.
@@ -174,6 +199,13 @@ class MainWindow(QMainWindow):
         self.start_button.setEnabled(False)
         self.start_button.clicked.connect(self.toggle_session)
         self._show_running(False)
+        self.vcam_checkbox = QCheckBox("Virtual camera")
+        self.vcam_checkbox.setToolTip(
+            "Send the picture to 'OBS Virtual Camera': pick that camera in Zoom, Meet, Discord… "
+            "No overlay or face boxes are sent. Needs OBS Studio 30+ (virtual camera started once)."
+        )
+        self.vcam_checkbox.setChecked(config.virtual_camera)
+        self.vcam_checkbox.toggled.connect(self._on_vcam_toggled)
         self.overlay_checkbox = QCheckBox("Overlay")
         self.overlay_checkbox.setChecked(config.show_overlay)
         self.overlay_checkbox.toggled.connect(self._on_overlay_toggled)
@@ -256,6 +288,8 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.camera_combo)
         controls.addWidget(self.refresh_button)
         controls.addWidget(self.start_button)
+        controls.addSpacing(12)
+        controls.addWidget(self.vcam_checkbox)
         controls.addStretch(1)
         controls.addWidget(self.boxes_checkbox)
         controls.addWidget(self.overlay_checkbox)
@@ -598,7 +632,7 @@ class MainWindow(QMainWindow):
             self.config.camera_index,
             width=self.config.capture_width,
             height=self.config.capture_height,
-            on_result=bridge.notify_result,
+            on_result=self._on_result,
             on_error=lambda exc: bridge.session_error.emit(
                 sid, str(exc), isinstance(exc, CameraError)
             ),
@@ -614,6 +648,7 @@ class MainWindow(QMainWindow):
         self._display_fps.reset()
         self._session.start()
         self._show_running(True)
+        self._start_vcam()
         self.camera_combo.setEnabled(False)
         self.refresh_button.setEnabled(False)
         self.video.clear("Opening camera…")
@@ -635,10 +670,59 @@ class MainWindow(QMainWindow):
             return
         session, self._session = self._session, None
         session.stop()
+        self._stop_vcam()
         self._show_running(False)
         self._set_controls_enabled(True)
         self.video.clear()
         self.statusBar().showMessage("Stopped", 3000)
+
+    # ------------------------------------------------------------------ virtual camera
+
+    def _on_result(self, result: ProcessedFrame) -> None:
+        """Pipeline thread: feed the virtual camera, then wake the UI."""
+        vcam = self._vcam  # one attribute read: safe against the UI thread swapping it
+        if vcam is not None:
+            vcam.submit(result.image)
+        self.bridge.notify_result(result)
+
+    def _on_vcam_toggled(self, checked: bool) -> None:
+        self.config.virtual_camera = checked
+        if not self.is_running:
+            return
+        if checked:
+            self._start_vcam()
+        else:
+            self._stop_vcam()
+
+    def _start_vcam(self) -> None:
+        if not self.config.virtual_camera or self._vcam is not None:
+            return
+        sink = self._vcam_factory(self.config.capture_width, self.config.capture_height)
+        try:
+            sink.start()
+        except VirtualCamError as exc:
+            self.vcam_checkbox.blockSignals(True)
+            self.vcam_checkbox.setChecked(False)
+            self.vcam_checkbox.blockSignals(False)
+            self.config.virtual_camera = False
+            self.statusBar().showMessage("Virtual camera unavailable", 5000)
+            QMessageBox.warning(self, "Virtual camera", str(exc))
+            return
+        self._vcam = sink
+        self.statusBar().showMessage(f"Virtual camera on: {sink.device}", 5000)
+
+    def _stop_vcam(self) -> None:
+        sink, self._vcam = self._vcam, None
+        if sink is not None:
+            sink.stop()
+
+    def _vcam_overlay_line(self) -> str | None:
+        sink = self._vcam
+        if sink is None:
+            return None
+        if sink.error is not None:
+            return f"VCam     error: {sink.error[:40]}"
+        return f"VCam    {VCAM_FPS:4.0f} fps  {sink.device}"
 
     def _on_session_started(self, sid: int, description: str) -> None:
         if sid == self._session_id and self.is_running:
@@ -695,9 +779,10 @@ class MainWindow(QMainWindow):
         self.video.set_faces(result.faces if self.boxes_checkbox.isChecked() else ())
         if self.overlay_checkbox.isChecked():
             latency_ms = (time.perf_counter_ns() - result.t_capture_ns) / 1e6
-            self.video.set_overlay(
-                format_overlay(self._session.stats(), self._display_fps.fps, latency_ms, result)
-            )
+            lines = format_overlay(self._session.stats(), self._display_fps.fps, latency_ms, result)
+            if (vcam_line := self._vcam_overlay_line()) is not None:
+                lines.append(vcam_line)
+            self.video.set_overlay(lines)
         else:
             self.video.set_overlay([])
         self.video.set_frame(result.image)  # triggers the repaint
