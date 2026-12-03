@@ -49,7 +49,8 @@ Inside processing (M4, D23–D25):
 - **Output thread** (`output/`): sinks for virtual camera and recorder, so a slow sink never stalls
   processing. The window's result callback (pipeline thread) hands each frame to the active sink
   via a latest-frame slot. The virtual camera thread sends at a fixed 30 fps, re-sending the newest
-  frame (D38); recorder keeps a small bounded buffer (frames dropped and counted if exceeded).
+  frame (D38); the recorder places frames by capture time and keeps a bounded queue (frames dropped and counted
+  if exceeded); microphone blocks come from a PortAudio thread (D40).
 - All threads are started/stopped by a single `Pipeline`/`App` controller; stop = set event → join
   with timeout → release devices.
 
@@ -115,7 +116,7 @@ Inside processing (M4, D23–D25):
   (D32).
 - `core/pipeline.py` — `Pipeline` (processing thread, SwapJob, publish in order), `Presenter`.
 - `output/virtual_cam.py` — `VirtualCamSink` (OBS Virtual Camera via pyvirtualcam, BGR, fixed
-  30 fps, `VirtualCamError` with how-to-fix hints); `output/recorder.py` (M9). Both match the
+  30 fps, `VirtualCamError` with how-to-fix hints); `output/recorder.py` — `Recorder` (PyAV: libx264 + AAC, mic via sounddevice, `RecordingError`). Both match the
   window's small `FrameSink` protocol (start / submit / stop).
 - `ui/download_dialog.py` (confirm + progress), `ui/swap_switch.py` (Original | Swapped),
 - `ui/main_window.py`, `ui/source_gallery.py` (thumbnail strip), `ui/video_widget.py`,

@@ -378,3 +378,25 @@ fixed inside OBS's camera extension, not settable from pyvirtualcam. Options: us
 Meet / Discord / Telegram (chosen); a third-party 420v virtual camera (unverified); our own CMIO
 camera extension (Swift + Developer ID signing, out of scope — revisit after M10 if needed).
 Not recommended: stripping WhatsApp's code signature (forum workaround).
+
+### D40. Recording with sound: PyAV (software libx264 + AAC) + sounddevice, capture-time pts (2026-12-03)
+User wants sound in recordings, which `cv2.VideoWriter` cannot do. Options: (a) PyAV + sounddevice
+in-process (chosen; FFmpeg libs and PortAudio come inside the wheels, `uv add av sounddevice`,
+approved by the user); (b) the `ffmpeg` CLI fed by a pipe (big Homebrew install, harder A/V sync).
+- Video: **software** `libx264` (preset veryfast, crf 20, 2 threads; ~3-8 ms per 720p frame) in
+  the recorder thread. Apple hardware encoders are NOT used: while probing codecs, a
+  `cv2.VideoWriter` `hvc1` (hardware HEVC) write hung and the Mac kernel-panicked in the Apple Video
+  Encoder driver (`dart-ave … PTE invalid exception`). libx264 is GPL — fine for this personal,
+  non-distributed tool; revisit before any distribution.
+- Sync: video pts = camera capture time − record start (1 ms time base, variable frame rate);
+  audio pts from the first microphone block's time, then contiguous samples (48 kHz mono AAC).
+  The processing delay (90-270 ms) therefore does not shift picture vs sound in the file. Frames
+  captured before Record was pressed are skipped. Mic/system clock drift is ignored (negligible
+  for minutes-long clips).
+- Bounded queues (30 frames, 400 audio blocks); full → drop and count, never block the pipeline.
+- Files: `~/Movies/FaceSwap Live/faceswap_<date>_<time>.mp4` (folder selectable, saved in
+  config); `+faststart` so QuickTime opens them quickly. Stop also finishes the recording.
+- Microphone: TCC status checked via AVFoundation (`microphone_access`); denied → clear message.
+- Known wart: opencv-python and PyAV each ship `libavdevice`, so macOS logs duplicate ObjC classes
+  (`AVFFrameReceiver`). They belong to FFmpeg's avfoundation *input* device, which we never use
+  (camera = OpenCV videoio, mic = PortAudio), so it is harmless here.

@@ -88,9 +88,9 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Verify in a call app (user): FaceTime ✓; WhatsApp for Mac shows black — not supported (D39)
 
 ## M9 — Recording
-- [ ] `output/recorder.py`: mp4 via `cv2.VideoWriter` on its own thread, bounded buffer
-- [ ] Record button, output folder, file naming, correct FPS/timestamps
-- [ ] Verify playback in QuickTime
+- [x] `output/recorder.py`: mp4 (H.264 libx264 + AAC mic sound via PyAV) on its own thread, bounded buffer (D40)
+- [x] Record button, output folder, file naming, correct FPS/timestamps (capture-time pts, A/V sync)
+- [x] Verify playback in QuickTime (user: sound present, lips in sync)
 
 ## M10 — Polish
 - [ ] `AppConfig` persisted to JSON between runs (load on start, save on change/exit)

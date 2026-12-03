@@ -64,6 +64,7 @@ def make_window(
     swapper: LazyModel[Any] | None = None,
     config: AppConfig | None = None,
     vcam_factory: Callable[[int, int], Any] | None = None,
+    recorder_factory: Callable[..., Any] | None = None,
 ) -> MainWindow:
     def request() -> CameraAccess:
         if requests is not None:
@@ -86,6 +87,7 @@ def make_window(
         swapper=swapper or LazyModel("sw", FakeSwapper),
         embedder=LazyModel("emb", FakeEmbedder),
         **({"vcam_factory": vcam_factory} if vcam_factory is not None else {}),
+        **({"recorder_factory": recorder_factory} if recorder_factory is not None else {}),
     )
 
 
@@ -551,4 +553,100 @@ def test_virtual_camera_missing_obs_shows_message_and_unchecks(
     assert any("OBS" in text for text in shown)
     assert not window.vcam_checkbox.isChecked() and not window.config.virtual_camera
     window.stop_session()
+    window.close()
+
+
+class FakeRecorder:
+    def __init__(self, path: Any, width: int, height: int, audio: bool, fail: bool = False) -> None:
+        self.path, self.size, self.audio, self.fail = path, (width, height), audio, fail
+        self.error: str | None = None
+        self.dropped_frames = 0
+        self.frames: list[int] = []
+        self.started = self.stopped = False
+
+    @property
+    def elapsed_s(self) -> float:
+        return 1.5
+
+    def start(self) -> None:
+        from faceswap.output.recorder import RecordingError
+
+        if self.fail:
+            raise RecordingError("No access to the microphone.")
+        self.started = True
+
+    def submit_frame(self, image: Any, t_capture_ns: int) -> None:
+        self.frames.append(t_capture_ns)
+
+    def stop(self) -> Any:
+        from faceswap.output.recorder import RecordingStats
+
+        self.stopped = True
+        return RecordingStats(self.path, 1.5, len(self.frames), 0, 0)
+
+
+def test_record_button_records_while_running(qapp: QApplication, tmp_path: Any) -> None:
+    recorders: list[FakeRecorder] = []
+
+    def factory(path: Any, w: int, h: int, audio: bool) -> FakeRecorder:
+        recorders.append(FakeRecorder(path, w, h, audio))
+        return recorders[-1]
+
+    config = AppConfig(recordings_dir=str(tmp_path))
+    window = make_window(FakeCamera(fps=100), config=config, recorder_factory=factory)
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    assert not window.record_button.isEnabled()  # camera not running
+    window.start_session()
+    assert window.record_button.isEnabled()
+    assert process_until(qapp, lambda: window.video._image is not None)
+    window.record_button.click()
+    rec = recorders[0]
+    assert rec.started and rec.audio and rec.path.parent == tmp_path
+    assert rec.path.name.startswith("faceswap_") and rec.path.suffix == ".mp4"
+    assert window.record_button.property("recording") and window.record_button.text() == "00:01"
+    assert process_until(qapp, lambda: len(rec.frames) > 2)
+    assert process_until(qapp, lambda: any("Rec" in line for line in window.video._overlay))
+    window.stop_session()  # Stop also finishes the recording
+    assert rec.stopped and window.record_button.text() == "Record"
+    assert not window.record_button.property("recording")
+    assert not window.record_button.isEnabled()
+    assert "Saved" in window.statusBar().currentMessage()
+    window.close()
+
+
+def test_record_start_failure_shows_message(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    window = make_window(
+        FakeCamera(fps=100), recorder_factory=lambda p, w, h, a: FakeRecorder(p, w, h, a, True)
+    )
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.start_session()
+    window.toggle_recording()
+    assert shown and "microphone" in shown[0]
+    assert window._recorder is None and window.record_button.text() == "Record"
+    assert window.is_running  # the camera keeps working
+    window.stop_session()
+    window.close()
+
+
+def test_recordings_button_opens_folder_in_finder(
+    qapp: QApplication, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import faceswap.ui.main_window as mw
+
+    opened: list[str] = []
+    monkeypatch.setattr(
+        mw.QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile())
+    )
+    folder = tmp_path / "rec"
+    window = make_window(FakeCamera(), config=AppConfig(recordings_dir=str(folder)))
+    texts = [a.text() for a in window.recordings_menu.actions() if not a.isSeparator()]
+    assert texts == [f"Saved to {folder}", "Show in Finder", "Change folder…"]
+    window.recordings_menu.actions()[2].trigger()  # Show in Finder
+    assert opened == [str(folder)] and folder.is_dir()  # created if missing
     window.close()

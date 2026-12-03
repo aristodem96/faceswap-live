@@ -1,4 +1,4 @@
-"""macOS camera permission (TCC) status, without extra dependencies.
+"""macOS camera / microphone permission (TCC) status, without extra dependencies.
 
 Calls `[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]` through the
 Objective-C runtime via ctypes. Qt's QCameraPermission is not reliable here: for a non-bundled
@@ -38,6 +38,16 @@ class CameraAccess(enum.IntEnum):
 
 def camera_access() -> CameraAccess:
     """Current camera authorization status for this process. Never raises."""
+    return _media_access("AVMediaTypeVideo")
+
+
+def microphone_access() -> CameraAccess:
+    """Current microphone authorization status (same values as for the camera). Never raises.
+    Unlike the camera, the system prompt appears by itself when an audio input is opened."""
+    return _media_access("AVMediaTypeAudio")
+
+
+def _media_access(media_symbol: str) -> CameraAccess:
     try:
         objc_path = ctypes.util.find_library("objc")
         if objc_path is None:
@@ -52,7 +62,7 @@ def camera_access() -> CameraAccess:
         send = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
             ("objc_msgSend", objc)
         )
-        media_type = ctypes.c_void_p.in_dll(avf, "AVMediaTypeVideo").value
+        media_type = ctypes.c_void_p.in_dll(avf, media_symbol).value
         cls = objc.objc_getClass(b"AVCaptureDevice")
         sel = objc.sel_registerName(b"authorizationStatusForMediaType:")
         if not (cls and sel and media_type):
@@ -60,7 +70,7 @@ def camera_access() -> CameraAccess:
         status = int(send(cls, sel, media_type))
         return CameraAccess(status) if status in (0, 1, 2, 3) else CameraAccess.UNKNOWN
     except (OSError, AttributeError, ValueError) as exc:
-        logger.warning("Cannot query camera permission: %s", exc)
+        logger.warning("Cannot query %s permission: %s", media_symbol, exc)
         return CameraAccess.UNKNOWN
 
 

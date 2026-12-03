@@ -53,6 +53,9 @@ class AppConfig:
     enhance_strength: int = 70
     # Virtual camera (M8): send the output to OBS Virtual Camera while the camera runs.
     virtual_camera: bool = False
+    # Recording (M9): "" = ~/Movies/FaceSwap Live; sound from the default microphone.
+    recordings_dir: str = ""
+    record_audio: bool = True
     models_dir: str = ""  # empty = <project>/models
 
     @classmethod

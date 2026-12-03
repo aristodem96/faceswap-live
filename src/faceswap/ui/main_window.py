@@ -12,8 +12,17 @@ from typing import Any, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtCore import QRectF, Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QDesktopServices,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractButton,
     QCheckBox,
@@ -22,6 +31,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSlider,
@@ -51,6 +61,14 @@ from faceswap.core.session import LiveSession, SessionStats
 from faceswap.core.source_faces import Embedder, SourceFace, load_source_face
 from faceswap.core.source_gallery import HOTKEY_SLOTS, SourceGallery
 from faceswap.core.swapper import Swapper
+from faceswap.output.recorder import (
+    MicrophoneSource,
+    Recorder,
+    RecordingError,
+    RecordingStats,
+    default_recordings_dir,
+    new_recording_path,
+)
 from faceswap.output.virtual_cam import VirtualCamError, VirtualCamSink
 from faceswap.ui.bridge import CoreBridge
 from faceswap.ui.download_dialog import confirm_download, download_models
@@ -75,6 +93,43 @@ QPushButton#start[running="true"]:hover { background: #c74545; }
 QPushButton#start[running="true"]:pressed { background: #8f2f2f; }
 QPushButton#start:disabled { background: #3a3a3a; color: #777; }
 """
+# Same shape as Start; idle = light with a red dot, recording = red with a white square + timer.
+RECORD_BUTTON_STYLE = """
+QPushButton#record { padding: 6px 18px; border-radius: 8px; font-weight: bold; font-size: 14px;
+                     color: #333; background: #ffffff; border: 1px solid #c8c8c8;
+                     min-width: 92px; }
+QPushButton#record:hover { background: #f4f4f4; }
+QPushButton#record:pressed { background: #e6e6e6; }
+QPushButton#record[recording="true"] { color: white; background: #b23b3b; border: none; }
+QPushButton#record[recording="true"]:hover { background: #c74545; }
+QPushButton#record[recording="true"]:pressed { background: #8f2f2f; }
+QPushButton#record:disabled { color: #999; background: #eeeeee; border: 1px solid #dddddd; }
+QPushButton#recordings { padding: 6px 14px; border-radius: 8px; font-size: 14px; color: #333;
+                         background: #ffffff; border: 1px solid #c8c8c8; }
+QPushButton#recordings:hover { background: #f4f4f4; }
+QPushButton#recordings:pressed { background: #e6e6e6; }
+QPushButton#recordings::menu-indicator { image: none; width: 0px; }
+"""
+
+
+def record_icon(recording: bool, size: int = 14) -> QIcon:
+    """Red dot (start recording) or white rounded square (stop), drawn once per state."""
+    pixmap = QPixmap(size * 2, size * 2)  # 2x for Retina
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    if recording:
+        painter.setBrush(QColor("white"))
+        painter.drawRoundedRect(QRectF(6, 6, size * 2 - 12, size * 2 - 12), 3, 3)
+    else:
+        painter.setBrush(QColor("#e03131"))
+        painter.drawEllipse(QRectF(2, 2, size * 2 - 4, size * 2 - 4))
+    painter.end()
+    pixmap.setDevicePixelRatio(2.0)
+    return QIcon(pixmap)
+
+
 MASK_CHOICES = (
     ("oval", "Oval", "Soft oval from brows to chin (default)"),
     ("outline", "Face outline", "Follows your jaw line: ears, hair and neck stay yours"),
@@ -128,6 +183,33 @@ def default_vcam_factory(width: int, height: int) -> FrameSink:
     return VirtualCamSink(width, height, VCAM_FPS)
 
 
+class RecorderLike(Protocol):
+    """What the window needs from a recorder (Recorder, or a fake in tests)."""
+
+    path: Path
+    error: str | None
+    dropped_frames: int
+
+    @property
+    def elapsed_s(self) -> float: ...
+    def start(self) -> None: ...
+    def submit_frame(self, image: NDArray[np.uint8], t_capture_ns: int) -> None: ...
+    def stop(self) -> RecordingStats: ...
+
+
+def default_recorder_factory(path: Path, width: int, height: int, audio: bool) -> RecorderLike:
+    return Recorder(path, width, height, audio=MicrophoneSource() if audio else None)
+
+
+def format_duration(seconds: float) -> str:
+    minutes, secs = divmod(int(seconds), 60)
+    return (
+        f"{minutes // 60}:{minutes % 60:02d}:{secs:02d}"
+        if minutes >= 60
+        else f"{minutes:02d}:{secs:02d}"
+    )
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -141,6 +223,7 @@ class MainWindow(QMainWindow):
         swapper: LazyModel[Swapper] | None = None,
         embedder: LazyModel[Embedder] | None = None,
         vcam_factory: Callable[[int, int], FrameSink] = default_vcam_factory,
+        recorder_factory: Callable[[Path, int, int, bool], RecorderLike] = default_recorder_factory,
     ) -> None:
         super().__init__()
         self.setWindowTitle("FaceSwap Live")
@@ -153,6 +236,11 @@ class MainWindow(QMainWindow):
         self._session_id = 0
         self._vcam_factory = vcam_factory
         self._vcam: FrameSink | None = None  # open only while a session runs and it is enabled
+        self._recorder_factory = recorder_factory
+        self._recorder: RecorderLike | None = None
+        self._record_timer = QTimer(self)
+        self._record_timer.setInterval(500)
+        self._record_timer.timeout.connect(self._update_record_button)
         self._display_fps = FpsMeter()
         # Models are shared across sessions and load in the background (CoreML init takes
         # seconds), so they are usually ready by the time the user presses Start.
@@ -206,6 +294,31 @@ class MainWindow(QMainWindow):
         )
         self.vcam_checkbox.setChecked(config.virtual_camera)
         self.vcam_checkbox.toggled.connect(self._on_vcam_toggled)
+        self.record_button = QPushButton("Record")
+        self.record_button.setObjectName("record")
+        self.record_button.setStyleSheet(RECORD_BUTTON_STYLE)
+        self.record_button.setEnabled(False)  # only while the camera runs
+        self.record_button.clicked.connect(self.toggle_recording)
+        self.record_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._record_icons = (record_icon(False), record_icon(True))
+        # Same look as Record; a click opens a small menu: current folder, Show in Finder, Change.
+        self.record_folder_button = QPushButton("Recordings")
+        self.record_folder_button.setObjectName("recordings")
+        self.record_folder_button.setStyleSheet(RECORD_BUTTON_STYLE)
+        self.record_folder_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
+        )
+        self.record_folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.recordings_menu = QMenu(self.record_folder_button)
+        self._folder_path_action = self.recordings_menu.addAction("")
+        self._folder_path_action.setEnabled(False)  # shows where files go
+        self.recordings_menu.addSeparator()
+        self.recordings_menu.addAction("Show in Finder", self.open_recordings_dir)
+        self._change_folder_action = self.recordings_menu.addAction(
+            "Change folder…", self._choose_recordings_dir
+        )
+        self.record_folder_button.setMenu(self.recordings_menu)
+        self._show_recording(False)
         self.overlay_checkbox = QCheckBox("Overlay")
         self.overlay_checkbox.setChecked(config.show_overlay)
         self.overlay_checkbox.toggled.connect(self._on_overlay_toggled)
@@ -290,6 +403,9 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.start_button)
         controls.addSpacing(12)
         controls.addWidget(self.vcam_checkbox)
+        controls.addSpacing(12)
+        controls.addWidget(self.record_button)
+        controls.addWidget(self.record_folder_button)
         controls.addStretch(1)
         controls.addWidget(self.boxes_checkbox)
         controls.addWidget(self.overlay_checkbox)
@@ -648,6 +764,7 @@ class MainWindow(QMainWindow):
         self._display_fps.reset()
         self._session.start()
         self._show_running(True)
+        self.record_button.setEnabled(True)
         self._start_vcam()
         self.camera_combo.setEnabled(False)
         self.refresh_button.setEnabled(False)
@@ -668,13 +785,17 @@ class MainWindow(QMainWindow):
     def stop_session(self) -> None:
         if self._session is None:
             return
+        was_recording = self._recorder is not None
+        self._stop_recording()  # finish the file before the frames stop
+        self.record_button.setEnabled(False)
         session, self._session = self._session, None
         session.stop()
         self._stop_vcam()
         self._show_running(False)
         self._set_controls_enabled(True)
         self.video.clear()
-        self.statusBar().showMessage("Stopped", 3000)
+        if not was_recording:  # keep "Saved <path>" visible
+            self.statusBar().showMessage("Stopped", 3000)
 
     # ------------------------------------------------------------------ virtual camera
 
@@ -683,6 +804,9 @@ class MainWindow(QMainWindow):
         vcam = self._vcam  # one attribute read: safe against the UI thread swapping it
         if vcam is not None:
             vcam.submit(result.image)
+        recorder = self._recorder
+        if recorder is not None:
+            recorder.submit_frame(result.image, result.t_capture_ns)
         self.bridge.notify_result(result)
 
     def _on_vcam_toggled(self, checked: bool) -> None:
@@ -715,6 +839,108 @@ class MainWindow(QMainWindow):
         sink, self._vcam = self._vcam, None
         if sink is not None:
             sink.stop()
+
+    # ------------------------------------------------------------------ recording
+
+    def recordings_dir(self) -> Path:
+        configured = self.config.recordings_dir
+        return Path(configured).expanduser() if configured else default_recordings_dir()
+
+    def toggle_recording(self) -> None:
+        if self._recorder is not None:
+            self._stop_recording()
+        else:
+            self._start_recording()
+
+    def _start_recording(self) -> None:
+        if self._session is None or self._recorder is not None:
+            return
+        latest = self._session.latest_result()
+        if latest is not None:
+            height, width = latest.image.shape[:2]
+        else:
+            width, height = self.config.capture_width, self.config.capture_height
+        path = new_recording_path(self.recordings_dir())
+        recorder = self._recorder_factory(path, width, height, self.config.record_audio)
+        try:
+            recorder.start()
+        except (RecordingError, OSError) as exc:
+            self.statusBar().showMessage("Recording failed to start", 5000)
+            QMessageBox.warning(self, "Recording", str(exc))
+            return
+        self._recorder = recorder
+        self._show_recording(True)
+        self._record_timer.start()
+        self.statusBar().showMessage(f"Recording to {path}", 5000)
+
+    def _stop_recording(self) -> None:
+        recorder, self._recorder = self._recorder, None
+        if recorder is None:
+            return
+        self._record_timer.stop()
+        stats = recorder.stop()
+        self._show_recording(False)
+        if recorder.error is not None:
+            QMessageBox.warning(
+                self, "Recording", f"Recording stopped with an error: {recorder.error}"
+            )
+        dropped = f", {stats.dropped_frames} frames dropped" if stats.dropped_frames else ""
+        self.statusBar().showMessage(
+            f"Saved {stats.path} ({format_duration(stats.duration_s)}{dropped})", 15000
+        )
+
+    def _show_recording(self, recording: bool) -> None:
+        button = self.record_button
+        button.setProperty("recording", recording)
+        button.style().unpolish(button)
+        button.style().polish(button)
+        button.setToolTip(
+            "Stop recording and save the file"
+            if recording
+            else "Record the output (no overlay) with microphone sound to an mp4 file"
+        )
+        button.setIcon(self._record_icons[1 if recording else 0])
+        self._change_folder_action.setEnabled(not recording)
+        self._show_recordings_dir()
+        self._update_record_button()
+
+    def _show_recordings_dir(self) -> None:
+        directory = str(self.recordings_dir()).replace(str(Path.home()), "~", 1)
+        self._folder_path_action.setText(f"Saved to {directory}")
+        self.record_folder_button.setToolTip(f"Recordings folder: {directory}")
+
+    def _update_record_button(self) -> None:
+        recorder = self._recorder
+        if recorder is None:
+            self.record_button.setText("Record")
+        else:
+            self.record_button.setText(format_duration(recorder.elapsed_s))
+
+    def open_recordings_dir(self) -> None:
+        directory = self.recordings_dir()
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "Recordings", f"Cannot open {directory}: {exc}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
+
+    def _choose_recordings_dir(self) -> None:
+        directory = QFileDialog.getExistingDirectory(
+            self, "Folder for recordings", str(self.recordings_dir())
+        )
+        if directory:
+            self.config.recordings_dir = directory
+            self._show_recordings_dir()
+            self.statusBar().showMessage(f"Recordings will be saved to {directory}", 5000)
+
+    def _record_overlay_line(self) -> str | None:
+        recorder = self._recorder
+        if recorder is None:
+            return None
+        if recorder.error is not None:
+            return f"Rec      error: {recorder.error[:40]}"
+        return f"Rec     {format_duration(recorder.elapsed_s)}  dropped {recorder.dropped_frames}"
 
     def _vcam_overlay_line(self) -> str | None:
         sink = self._vcam
@@ -780,8 +1006,9 @@ class MainWindow(QMainWindow):
         if self.overlay_checkbox.isChecked():
             latency_ms = (time.perf_counter_ns() - result.t_capture_ns) / 1e6
             lines = format_overlay(self._session.stats(), self._display_fps.fps, latency_ms, result)
-            if (vcam_line := self._vcam_overlay_line()) is not None:
-                lines.append(vcam_line)
+            for extra in (self._vcam_overlay_line(), self._record_overlay_line()):
+                if extra is not None:
+                    lines.append(extra)
             self.video.set_overlay(lines)
         else:
             self.video.set_overlay([])
