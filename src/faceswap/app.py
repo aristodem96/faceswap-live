@@ -73,6 +73,9 @@ def main(argv: list[str] | None = None) -> int:
 
         config.performance_mode = recommended_mode(mac_info())
     logger.info("FaceSwap Live %s, config %s", __version__, config_path)
+    from faceswap.core.coreml_cache import start_cache_cleanup
+
+    start_cache_cleanup()  # keeps the compiled-model cache small (D62), in the background
 
     app = QApplication(sys.argv[:1])
     app.setApplicationName("FaceSwap Live")

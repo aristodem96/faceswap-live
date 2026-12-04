@@ -833,3 +833,18 @@ target.
   but did not raise the likeness to the source (0.697 → 0.689). Only "less of me", not "more of
   them" → no slider.
 - HyperSwap 1a stays the default and best real-time model on Apple Silicon.
+
+## D62. Compiled-model cache stays small (2026-12-04, M17)
+- Every CoreML session setup has its own folder (D56), about twice its model's size (converted
+  model + compiled copy). One day of model tests left 67 folders, 20 GB.
+- On every start a background thread prunes it (`coreml_cache.prune_cache`):
+  1. folders whose model file is gone or was replaced (each folder stores a `signature.json`);
+  2. folders unused for 30 days (a `.last_used` file is touched whenever a session loads);
+  3. least recently used folders while the cache is over 10 GB.
+- Folders used within the last 24 h are never pruned for size: recompiling a model the user needs
+  costs minutes (AI voice), more than disk space is worth.
+- Safety: only folders named `<model>-<16 hex>` are touched; a folder is renamed to `*.deleting`
+  before removal (a removal cut short by quitting is finished on the next start, never reused);
+  a lock keeps the cleanup from picking a folder a session is about to load from.
+- Not touched: macOS's own compile cache (`~/Library/Caches/<app id>/com.apple.e5rt.e5bundlecache`),
+  managed by macOS.

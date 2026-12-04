@@ -155,6 +155,11 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Scouted and measured: AlphaFace 256 (same likeness, 6x slower) and identity weight (no gain) (D61)
 - [x] Visual check by the user: Sharpen 0 vs 30 %, Combine with 3-5 photos, Keep my eyes
 
+## M17 — Maintenance: cache and release build
+- [x] Compiled-model cache pruned on start: stale, unused 30 days, LRU over 10 GB (D62)
+- [ ] New .app / .dmg build with M16 + M17
+- [ ] Check in the built app: AI voice import (spawned process), cache cleanup in the log
+
 ## Known issues
 - `opencv-python` (full) is used, not headless: insightface 2.1 depends on it (D9).
 - Environment baseline (2026-12-03): Python 3.11.8, numpy 2.4.6, opencv 5.1.0, onnxruntime 1.32.0,

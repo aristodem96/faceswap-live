@@ -180,7 +180,7 @@ Click the video first if a text field has focus.
 | Models (from source) | `models/` in the project folder |
 | Recordings | `~/Movies/FaceSwap Live/` (changeable) |
 | Log | `~/Library/Logs/FaceSwap Live/faceswap.log` (Help → Show Log Folder) |
-| Compiled GPU models (cache) | `~/Library/Caches/FaceSwap Live` (safe to delete; rebuilt when needed) |
+| Compiled GPU models (cache) | `~/Library/Caches/FaceSwap Live` (kept under ~10 GB, unused parts removed automatically; safe to delete, rebuilt when needed) |
 
 To remove an AI voice, delete its folder in `models/voices/` while the app is closed.
 
