@@ -26,6 +26,10 @@ class CoreBridge(QObject):
     model_failed = Signal(str, str)  # model name, message
     perf_measured = Signal(str, float, float)  # swap model id, GPU ms, Neural Engine ms (D45)
     voice_test_done = Signal(str)  # "" = played, else the error message (M14)
+    voice_test_recording = Signal()  # the Test recording started: "Speak…" (M15)
+    ai_voice_ready = Signal(int, object, str)  # request id, RvcEffect or None, error (M15)
+    ai_voice_progress = Signal(int, object)  # request id, core.ai_voice.LoadProgress
+    voice_added = Signal(object, str)  # VoiceInfo or None, error (M15)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)

@@ -67,6 +67,10 @@ class AppConfig:
     voice_timbre: int = 0
     voice_output: str = ""
     voice_stereo: str = "mac_apps"  # core.voice.STEREO_MODES: mac_apps | same (D53)
+    # AI voice (M15, D54): "" = Pitch/Timbre, else a folder name in models/voices/.
+    voice_model: str = ""
+    voice_similarity: int = 50  # percent: how much the voice's index replaces your accent
+    voice_lip_sync: bool = True  # delay the virtual camera by the voice's delay
     # Swap speed measured on this Mac (D45); re-measured when the chip or swap model changes.
     perf_chip: str = ""
     perf_model: str = ""

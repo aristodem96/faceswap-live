@@ -108,3 +108,27 @@ def test_busy_camera_mentions_stopping_obs(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(pyvirtualcam, "Camera", busy)
     with pytest.raises(VirtualCamError, match="Stop Virtual Camera"):
         open_obs_camera(1280, 720, 30.0)
+
+
+def test_lip_sync_holds_each_frame_back_by_delay_s() -> None:
+    sink, cams = make_sink()
+    sink.delay_s = 0.3
+    sink.start()
+    cam = cams[0]
+    red = np.zeros((48, 64, 3), np.uint8)
+    red[..., 2] = 255
+    submitted = time.monotonic()
+    sink.submit(red)
+    assert wait_for(lambda: any(f[0, 0, 2] == 255 for f in cam.sent), timeout_s=2.0)
+    first_red = next(i for i, f in enumerate(cam.sent) if f[0, 0, 2] == 255)
+    waited = time.monotonic() - submitted
+    assert waited >= 0.29  # the picture came out only after the voice's delay
+    assert all(not f.any() for f in cam.sent[:first_red])  # black (the older picture) before
+    sink.delay_s = 0.0  # off: new frames go out right away
+    blue = np.zeros((48, 64, 3), np.uint8)
+    blue[..., 0] = 255
+    t = time.monotonic()
+    sink.submit(blue)
+    assert wait_for(lambda: cam.sent[-1][0, 0, 0] == 255, timeout_s=1.0)
+    assert time.monotonic() - t < 0.2
+    sink.stop()

@@ -18,9 +18,11 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from faceswap.core.coreml_cache import with_model_cache
 from faceswap.core.detector import MODEL_PACK, Provider, detector_providers
 from faceswap.core.errors import ModelLoadError
 from faceswap.core.models import LazyModel, import_insightface, require_files
+from faceswap.core.ort_options import session_options
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +50,13 @@ class FaceLandmarker:
 
         t0 = time.perf_counter()
         try:
-            self._model = get_model(str(pack_dir / LANDMARK_MODEL), providers=list(providers))
+            # insightface caches CoreML only for the detector: the landmarks need ours (D56).
+            path = pack_dir / LANDMARK_MODEL
+            self._model = get_model(
+                str(path),
+                providers=with_model_cache(providers, path),
+                sess_options=session_options(),
+            )
             self._model.prepare(ctx_id=0)
         except Exception as exc:
             raise ModelLoadError(f"Cannot initialize face landmarks model: {exc}") from exc

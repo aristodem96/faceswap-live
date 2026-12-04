@@ -30,8 +30,10 @@ import numpy as np
 from numpy.typing import NDArray
 
 from faceswap.core.align import align_face
+from faceswap.core.coreml_cache import with_model_cache
 from faceswap.core.errors import ModelLoadError
 from faceswap.core.models import require_files
+from faceswap.core.ort_options import session_options
 
 logger = logging.getLogger(__name__)
 
@@ -189,10 +191,10 @@ class InswapperSwapper:
         t0 = time.perf_counter()
         try:
             self._emap = load_emap(model_path)
-            options = ort.SessionOptions()
-            options.log_severity_level = 3
+            options = session_options()
             if providers is None:
                 providers = [("CoreMLExecutionProvider", COREML_OPTIONS), "CPUExecutionProvider"]
+            providers = with_model_cache(providers, model_path)
             self._session = ort.InferenceSession(str(model_path), options, providers=providers)
         except ModelLoadError:
             raise
@@ -235,10 +237,10 @@ class InswapperSwapper:
 def _create_session(model_path: Path, providers: list[Provider] | None) -> Any:
     import onnxruntime as ort
 
-    options = ort.SessionOptions()
-    options.log_severity_level = 3
+    options = session_options()
     if providers is None:
         providers = [("CoreMLExecutionProvider", COREML_OPTIONS), "CPUExecutionProvider"]
+    providers = with_model_cache(providers, model_path)
     return ort.InferenceSession(str(model_path), options, providers=providers)
 
 

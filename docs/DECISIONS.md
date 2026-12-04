@@ -645,3 +645,125 @@ nothing, while Test and the level meter worked. Found in the system log, during 
   Safari: only the default gives sound there. FaceTime is assumed to
   behave like Safari (same Apple voice processing); not measured yet.
 - Help → Voice and Camera for Calls and the status bar mention Mic Mode → Standard.
+
+### D54. AI voice (RVC v2) on onnxruntime, own voices with consent, lip sync (2026-12-04)
+Goal (user): the voice of a specific character/person in live calls, as realistic as possible
+but working in real time; any RVC voice the user may use can be added "simply".
+- **Model kind: RVC v2** (Retrieval-based Voice Conversion). Thousands of community voices exist
+  as a `.pth` (~55 MB) + optional faiss `.index`. Zero-shot converters (Seed-VC, OpenVoice) are
+  heavier and less natural live. RVC v1, so-vits-svc, XTTS are not supported (clear message).
+- **Inference without PyTorch**: three ONNX models. ContentVec (`contentvec_768l12.onnx`, MIT,
+  huggingface voiceclonnx/rvc, 378 MB) = what is said; RMVPE (`rmvpe.onnx`, MIT, official
+  lj1995/VoiceConversionWebUI, 362 MB) = pitch; the voice's synthesizer, converted on import.
+  Mel bank / F0 decoding re-implemented in numpy (checked: 220 Hz tone → 220.15 Hz).
+- **Import ("Add voice…")** converts `.pth`/`.zip` → ONNX with PyTorch (dependency added, only
+  imported then; `torch.load(weights_only=True)` so a downloaded file cannot run code) and the
+  vendored RVC model code (`third_party/rvc`, MIT, tag 2.2.231006) with fixes: the tag's ONNX
+  model crashed on export (flow tuples); `int()`/`max()` on lengths froze the attention to the
+  export length; `@torch.jit.script` needs sources the .app lacks. The export takes `skip_head`
+  and synthesizes only the new frames (RVC's real-time `infer(rate)`): 85 ms instead of 675 ms
+  for a 2.8 s window; the prior noise is scaled by 0.66666 inside (RVC's `infer`; upstream ONNX
+  left it out → noisier voice). Parity with PyTorch: correlation 0.9999.
+- **Streaming = RVC's real-time GUI algorithm** (gui_v1 / rvc_for_realtime): 0.25 s blocks, 2.5 s
+  of past context for ContentVec (measured: more context → features closer to the whole-clip
+  ones, 1.0 s 0.80 → 2.5 s 0.84 cosine; the newest frames lack future context in any streaming),
+  pitch only for new audio + cache, index blend on new frames, loudness follows the microphone
+  (pauses silent), SOLA join (best offset in 10 ms + 50 ms crossfade): no clicks (test).
+- **Speed (M3 Pro, per 0.25 s block)**: all CPU 198 ms median, p95 252 — too close to the budget
+  with the face swap running. ContentVec with a *fixed* input length (`add_free_dimension_
+  override_by_name`) compiles on CoreML MLProgram GPU: 20 ms instead of 87, identical output
+  (cosine 1.0000); with a free length CoreML refuses it. The first compile takes ~75 s, so it is
+  cached (`ModelCacheDirectory`, models/.coreml-cache, ~1.4 GB); later loads 0.2 s. The
+  synthesizer cannot be built by CoreML (dynamic `skip_head`), stays on CPU (78-90 ms); RMVPE on
+  CPU (13 ms). Total ~125 ms per 250 ms block, max 144.
+- **Delay**: block + worst compute of 3 timed warm blocks (2 untimed first: the first run after a
+  CoreML load took 755 ms) + 40 ms margin + SOLA tail ≈ **0.47-0.48 s**, fixed (the PortAudio
+  callback only copies; a worker thread runs the models). Real-time replay through the voice
+  changer: 0 underruns. Pitch/Timbre stays the instant option (43 ms).
+- **Lip sync**: "Sync lips" (default on) holds the virtual camera's frames back by the voice's
+  delay (bounded queue, references only). The preview stays live; recordings already align
+  audio by time.
+- **No leak of the real voice**: while an AI voice loads the virtual mic gets silence.
+- **Consent**: adding a voice requires ticking "my own voice / a fictional or synthetic voice I may
+  use / the owner agreed"; stored in voice.json. The assistant did not fetch or test models of
+  real people without consent (e.g. a politician's fan model); a cartoon fan model (SpongeBob,
+  no license) was used only for a local test and is not distributed.
+- **Free voice**: "Get a free voice (Tsukuyomi-chan)…" downloads the official model zip (256 MB,
+  SHA256-pinned) from the author's site and installs variant 通常1. Terms: voice changing allowed
+  (live too), no politics / attacks on real people, credit shown while used; not bundled in
+  the .dmg (the author forbids standalone redistribution).
+- Similarity slider = RVC index rate (default 0.5); faiss-cpu (MIT, 5 MB) added for `.index`.
+- RVC's `protect` = 0.33 (fixed, no slider): on unvoiced frames the index replaces at most 33 % of your features. Without it a high Similarity swallowed consonants (s/t/k): their nearest index frames are often pauses or vowels.
+
+## D55. All PortAudio calls go through one lock (2026-12-04, M15)
+**Problem**: the app crashed (SIGABRT, heap corruption in PortAudio `CloseStream`) while another
+thread was in `Pa_OpenStream` and a third was stopping a stream: the Test clip thread, the voice
+changer (UI thread) and the recorder open/close streams independently, and PortAudio is not
+thread-safe. `sounddevice.rec/play` made it worse: they share one module-global stream and
+`play` closes the previous one from whichever thread calls it.
+**Decision**: `core/audio_io.py` owns PortAudio access. Opening + starting, stopping + closing,
+listing devices and re-initializing (device rescan after installing BlackHole) run under one
+`PORTAUDIO_LOCK` (RLock). Audio callbacks never take it. Test clips use their own
+`InputStream`/`OutputStream` (callback + event, timeout) instead of `rec/play`. A rescan is
+refused while any stream is open (terminating would free it under its owner).
+**Check**: a test churns open/close/query from 4 threads on fake streams: 0 overlaps with the
+lock, 199 without it.
+
+## D56. A persistent CoreML compile cache for every model (2026-12-04, M15)
+**Problem**: a recording had no sound: the AI voice was still loading (the call and the file get
+silence meanwhile, by design) and loading took 66 s instead of 2 s. Cause: every ONNX Runtime
+CoreML session without `ModelCacheDirectory` converts the model to a new temporary CoreML model;
+macOS compiles it again and stores the result in its own cache
+(`~/Library/Caches/org.python.python/com.apple.e5rt.e5bundlecache`, the .app: `local.faceswaplive`)
+under a key that is never used again. That cache grew by ~1 GB per launch: 55 GB in two days, the
+disk 97 % full, and macOS then cleared cache entries, so even cached models compiled again.
+Only insightface's detector and ContentVec (models/.coreml-cache) had a cache.
+**Decision**: `core/coreml_cache.with_model_cache()` adds `ModelCacheDirectory` to the CoreML
+provider of every session: swappers (GPU and Neural Engine), enhancers (loaded from bytes: a
+variant key), XSeg / BiSeNet masks, landmarks (insightface caches only the detector), ContentVec.
+ONNX Runtime keys its cache by the model path only, so each distinct session gets its own
+directory in `~/Library/Caches/FaceSwap Live/CoreML/<model>-<hash>`: resolved path, size and
+mtime of the file, CoreML options, fixed input sizes, a variant and the ONNX Runtime version.
+**Measured** (each model loaded twice in separate processes, M3 Pro): second load adds 0 macOS
+cache entries for every model (before: +1..+18 per model per launch, forever); outputs identical;
+load 0.1-0.8 s instead of 2-5 s; ContentVec 0.5 s instead of 75 s.
+**UI**: while an AI voice loads, the voice row shows a progress bar and an orange note with the
+stage and the seconds waited ("Preparing the AI voice for this Mac (once, 1-2 min)… 12 s: silence
+until ready, don't record yet"); then a green "AI voice ready" for 8 s. Stages come from
+`AiVoices.create_effect(progress=…)`: speech models (a first compile is detected from the
+ContentVec cache folder: ~80 s expected, else ~3 s), the voice, 5 warm-up runs. Inside one
+model load there is no real progress, so the bar moves by time (1 - e^(-t/expected)) and never
+passes the stage's end. Record warns while loading (the status bar alone was overwritten).
+The old system cache is not deleted by the app (it belongs to macOS / Python); the user can
+delete it once.
+
+## D57. Voices are converted in a separate process (2026-12-04, M15)
+**Problem**: the app aborted (SIGABRT, `OMP: Error #15`) while adding a voice. faiss-cpu and
+PyTorch each ship their own `libomp.dylib`; once a voice index had run a faiss search, faiss'
+OpenMP was initialized, and importing PyTorch for the `.pth` → ONNX export initialized a second
+copy, which OpenMP answers with `abort()`. Reproduced in a plain script (faiss search, then
+`import torch`). The killed import also left a `models/voices/.import-*` work folder.
+**Options**: `KMP_DUPLICATE_LIB_OK=TRUE` (Intel calls it unsafe: wrong results or crashes);
+importing torch first (then faiss' copy aborts instead); one shared libomp (we do not build
+these wheels); a child process for the export.
+**Decision**: `rvc_export.export_voice_isolated()` runs `export_voice` in a spawned process
+(`ProcessPoolExecutor`, 1 worker), the default exporter of `import_voice`. PyTorch never loads in
+the app process; its errors (`VoiceImportError`) come back as before, and a native crash in the
+child becomes a `VoiceImportError` instead of closing the app. Costs ~2 s of child start-up per
+added voice. `multiprocessing.freeze_support()` in both entry points (the frozen .app needs it).
+`AiVoices` deletes leftover `.import-*` folders on start (only the app's own temp folders).
+
+## D58. onnxruntime thread pools don't spin (2026-12-04, M15)
+**Problem:** in video calls the AI voice was choppy. With the face swap running, a 0.25 s voice
+block took 290-960 ms instead of ~125 ms: the output had gaps. Every onnxruntime session's CPU
+pool busy-waits (spins) after each run; with a dozen sessions those threads took the cores the
+voice synthesizer (CPU) needed. Nothing showed the gaps (`underruns` was never reported).
+**Decision:** one `core/ort_options.session_options()` for every session: spinning off
+(`session.intra_op/inter_op.allow_spinning = 0`). insightface copies only some SessionOptions
+fields for the detector, so its options factory is pointed at ours (internal API, guarded).
+The voice row shows "AI voice can't keep up" for 3 s after a gap, and the log gets a line at
+most every 10 s.
+**Measured** (M3 Pro, HyperSwap 1a + occlusion + color match, synthetic camera, voice paced in
+real time): voice block median 287 → 194 ms, p95 438 → 229 ms, blocks over the 250 ms budget
+89 % → 0 %; face output 10.2 → 12.6 fps. Fewer threads per session (4/6) was slower than the
+default count with spinning off.

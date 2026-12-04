@@ -128,7 +128,21 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] WhatsApp/FaceTime silence fixed: opposite-phase 2nd channel + Mic Mode Standard (D53)
 - [ ] Check FaceTime with "Safari / FaceTime" and Chrome with "Chrome, Zoom, Discord"
 - [ ] Check by the user: Test button, then a real call with BlackHole as the microphone
-- [ ] Next milestone: a specific person's voice (RVC spike: latency and FPS cost on the M3 Pro)
+- [x] Next milestone: a specific person's voice → M15
+
+## M15 — AI voice (RVC)
+- [x] Spike: RVC v2 on onnxruntime (ContentVec + RMVPE + voice), quality and speed measured (D54)
+- [x] Streaming like RVC's real-time mode: context, pitch cache, index, loudness, SOLA (D54)
+- [x] ContentVec on the CoreML GPU with a fixed window + compile cache; ~125 ms per 0.25 s block
+- [x] Effect chooser (Pitch / Timbre | AI voices), Similarity, Test = the live algorithm
+- [x] "Add voice…": .pth / .zip (+ .index) → ONNX, mandatory consent, credit
+- [x] "Get a free voice (Tsukuyomi-chan)" with the author's credit
+- [x] "Sync lips": the virtual camera waits for the voice (~0.48 s)
+- [x] Check by the user: Test with an AI voice, then a real call (voice + Sync lips) with the swap on
+- [x] Measure FPS of the face swap while the AI voice runs: 12.6 fps with it vs 15.2 without
+  (synthetic, HyperSwap + occlusion); voice block p95 229 of 250 ms, so the block stays 0.25 s
+- [x] Fixes after real calls: voice import in a child process (D57), Similarity keeps consonants
+  (RVC protect), onnxruntime pools don't spin + "can't keep up" warning (D58)
 
 ## Known issues
 - `opencv-python` (full) is used, not headless: insightface 2.1 depends on it (D9).

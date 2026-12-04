@@ -30,8 +30,10 @@ from typing import Protocol
 import cv2
 import numpy as np
 
+from faceswap.core.coreml_cache import with_model_cache
 from faceswap.core.errors import ModelLoadError
 from faceswap.core.models import LazyModel, require_files
+from faceswap.core.ort_options import session_options
 from faceswap.core.swapper import FloatArray, Frame, Provider
 
 logger = logging.getLogger(__name__)
@@ -74,9 +76,9 @@ def soften(mask: FloatArray, size: int) -> FloatArray:
 def _session(model_path: Path, batch_dim: str, providers: list[Provider]):  # type: ignore[no-untyped-def]
     import onnxruntime as ort
 
-    options = ort.SessionOptions()
-    options.log_severity_level = 3
+    options = session_options()
     options.add_free_dimension_override_by_name(batch_dim, 1)
+    providers = with_model_cache(providers, model_path, fixed_dims={batch_dim: 1})
     try:
         return ort.InferenceSession(str(model_path), options, providers=providers)
     except Exception as exc:

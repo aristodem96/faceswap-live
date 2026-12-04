@@ -8,12 +8,18 @@ The sink runs its own thread at a FIXED frame rate (DECISIONS D38): the swap del
 with jitter, video-call apps expect a steady stream, so the newest frame is re-sent until a newer
 one arrives. Hand-off is a latest-frame slot: stale frames are replaced, never queued.
 Frames are sent as BGR (pyvirtualcam converts natively), resized only if their size differs.
+
+Lip sync (M15, DECISIONS D54): the AI voice reaches the call ~0.5 s after you speak, the video
+much sooner. With `delay_s` > 0 each frame is sent `delay_s` after it arrived, so lips and voice
+match. Frames wait in a bounded queue (references only: the pipeline never reuses frames).
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+import time
+from collections import deque
 from collections.abc import Callable
 from typing import Any, Protocol
 
@@ -38,6 +44,9 @@ IN_USE_HINT = (
     "Another app is already sending to the OBS Virtual Camera (probably OBS itself): click "
     "'Stop Virtual Camera' in OBS and try again."
 )
+
+
+MAX_DELAYED_FRAMES = 64  # 2 s at 30 fps: more delay than any voice effect needs
 
 
 class VirtualCamError(FaceSwapError):
@@ -91,6 +100,7 @@ class VirtualCamSink:
         self.frames_sent = 0
         self.device = ""
         self.error: str | None = None  # set if sending failed after start (thread ended)
+        self.delay_s = 0.0  # lip sync: send each frame this long after it arrived (any thread)
 
     @property
     def is_running(self) -> bool:
@@ -131,12 +141,21 @@ class VirtualCamSink:
         # Until the first processed frame: black (call apps show "camera starting" otherwise).
         current = np.zeros((self.height, self.width, 3), np.uint8)
         seen = 0
+        waiting: deque[tuple[float, Frame]] = deque(maxlen=MAX_DELAYED_FRAMES)
         try:
             while not self._stop.is_set():
                 got = self._slot.latest()
+                now = time.monotonic()
+                delay = self.delay_s
                 if got is not None and got[0] != seen:
                     seen = got[0]
-                    current = self._fit(got[1])
+                    if delay > 0:
+                        waiting.append((now, got[1]))
+                    else:
+                        waiting.clear()
+                        current = self._fit(got[1])
+                while waiting and waiting[0][0] <= now - delay:
+                    current = self._fit(waiting.popleft()[1])
                 camera.send(current)
                 self.frames_sent += 1
                 self.fps_meter.tick()

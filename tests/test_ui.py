@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -67,6 +69,66 @@ def fake_helpers(blackhole: bool = True, obs: bool = True, **kw: Any) -> Any:
     )
 
 
+class FakeEffect:
+    latency = 24_000  # 0.5 s at 48 kHz
+
+    def __init__(self, voice_id: str, semitones: float, similarity: float) -> None:
+        self.voice_id, self.semitones, self.similarity = voice_id, semitones, similarity
+        self.closed = False
+
+    def process(self, block: Any) -> Any:
+        return block
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeAiVoices:
+    """core.ai_voice.AiVoices without models: voices are VoiceInfo rows, effects are fakes."""
+
+    def __init__(
+        self, voices: Any = (), missing: Any = (), models_dir: Path = Path("/nonexistent")
+    ) -> None:
+        self.models_dir = models_dir
+        self._voices = list(voices)
+        self.missing = list(missing)
+        self.created: list[FakeEffect] = []
+        self.added: list[Any] = []
+        self.fail = ""
+        self.gate: threading.Event | None = None  # set: create_effect waits for it
+
+    def missing_base(self) -> list[Any]:
+        return list(self.missing)
+
+    def voices(self) -> list[Any]:
+        return list(self._voices)
+
+    def tsukuyomi_installed(self) -> bool:
+        return any(v.id == "tsukuyomi-chan" for v in self._voices)
+
+    def create_effect(
+        self, voice_id: str, semitones: float, similarity: float, progress: Any = None
+    ) -> FakeEffect:
+        from faceswap.core.ai_voice import LoadProgress
+
+        if progress is not None:
+            progress(LoadProgress(0.0, 0.75, "Preparing the AI voice", 0.2))
+        if self.gate is not None:
+            self.gate.wait(10)
+        if self.fail:
+            raise RuntimeError(self.fail)
+        self.created.append(FakeEffect(voice_id, semitones, similarity))
+        return self.created[-1]
+
+    def add_voice(self, model: Path, name: str, **kw: Any) -> Any:
+        from faceswap.core.voice_library import VoiceInfo
+
+        self.added.append((model, name, kw))
+        info = VoiceInfo(id=name.lower(), name=name, sample_rate=40000)
+        self._voices.append(info)
+        return info
+
+
 def make_window(
     cam: FakeCamera,
     devices: list[CameraDevice] | None = None,
@@ -81,6 +143,7 @@ def make_window(
     voice_factory: Callable[[str], Any] | None = None,
     helpers: Any = None,
     mac: Any = None,
+    ai_voices: Any = None,
 ) -> MainWindow:
     def request() -> CameraAccess:
         if requests is not None:
@@ -107,6 +170,7 @@ def make_window(
         **({"voice_factory": voice_factory} if voice_factory is not None else {}),
         helpers=helpers or fake_helpers(),
         mac=mac,
+        ai_voices=ai_voices or FakeAiVoices(),
     )
 
 
@@ -515,6 +579,7 @@ class FakeSink:
         self.frames_sent = 0
         self.frames: list[Any] = []
         self.started = self.stopped = False
+        self.delay_s = 0.0
 
     def start(self) -> None:
         from faceswap.output.virtual_cam import VirtualCamError
@@ -668,6 +733,19 @@ def test_recordings_button_opens_folder_in_finder(
     assert texts == [f"Saved to {folder}", "Show in Finder", "Change folder…"]
     window.recordings_menu.actions()[2].trigger()  # Show in Finder
     assert opened == [str(folder)] and folder.is_dir()  # created if missing
+    # With recordings: Finder shows the newest one selected (old ones are easy to mix up).
+    revealed: list[Path] = []
+    monkeypatch.setattr(mw, "reveal_in_finder", revealed.append)
+    old, new = (
+        folder / "faceswap_2026-12-04_01-34-48.mp4",
+        folder / "faceswap_2026-12-04_02-05-00.mp4",
+    )
+    for i, path in enumerate((new, old)):  # the older name is written last…
+        path.write_bytes(b"x")
+        os.utime(path, (1000 + i, 1000 + i))
+    os.utime(new, (5000, 5000))  # …but the newest by time wins
+    window.recordings_menu.actions()[2].trigger()
+    assert revealed == [new] and len(opened) == 1
     window.close()
 
 
@@ -939,6 +1017,19 @@ class FakeVoice:
         self.level = 0.0
         self.running = False
         self.listeners: list[Any] = []
+        self.muted = False
+        self.effect: Any = None
+        self.effects: list[Any] = []
+
+    @property
+    def latency_s(self) -> float:
+        return self.effect.latency / self.sample_rate if self.effect is not None else 0.0
+
+    def set_effect(self, effect: Any) -> None:
+        if self.effect is not None and self.effect is not effect:
+            self.effect.close()
+        self.effect = effect
+        self.effects.append(effect)
 
     @property
     def is_running(self) -> bool:
@@ -953,6 +1044,7 @@ class FakeVoice:
 
     def stop(self) -> None:
         self.running = False
+        self.set_effect(None)
 
     def add_listener(self, listener: Any) -> None:
         self.listeners.append(listener)
@@ -972,10 +1064,13 @@ def test_voice_changer_follows_checkbox_and_sliders(qapp: QApplication) -> None:
     window = make_window(FakeCamera(fps=100), config=config, voice_factory=factory)
     assert window.pitch_value.text() == "-4" and window.timbre_value.text() == "+2"
     assert not window.pitch_slider.isEnabled() and not window.voice_target_combo.isEnabled()
+    assert not window.voice_model_combo.isEnabled() and not window.lip_sync_checkbox.isEnabled()
     window.voice_checkbox.setChecked(True)  # works without the camera
     voice = voices[0]
     assert voice.running and (voice.semitones, voice.timbre) == (-4, 2)
     assert window.pitch_slider.isEnabled() and window.voice_target_combo.isEnabled()
+    assert window.voice_model_combo.isEnabled()
+    assert not window.lip_sync_checkbox.isEnabled()  # Pitch / Timbre: no delay to sync
     assert voice.stereo_mode == "mac_apps"
     window.voice_target_combo.setCurrentIndex(window.voice_target_combo.findData("same"))
     assert voice.stereo_mode == "same" and window.config.voice_stereo == "same"
@@ -1116,3 +1211,166 @@ def test_call_setup_dialog_shows_status_and_installs(qapp: QApplication) -> None
     dialog.install_buttons[0].click()
     assert dialog.status_labels[0].text() == INSTALLED and dialog.install_buttons[0].isHidden()
     dialog.close()
+
+
+# ---------------------------------------------------------------- AI voice (M15)
+
+
+def ai_voice_rows(tmp_path: Path) -> list[Any]:
+    from faceswap.core.voice_library import VoiceInfo
+
+    with_index = VoiceInfo(id="bob", name="Bob", sample_rate=32000, credit="")
+    folder = tmp_path / "voices" / "bob"
+    folder.mkdir(parents=True)
+    (folder / "voice.index").write_bytes(b"x")
+    tsukuyomi = VoiceInfo(
+        id="tsukuyomi-chan", name="Tsukuyomi-chan", sample_rate=40000, credit="© Rei Yumesaki"
+    )
+    return [with_index, tsukuyomi]
+
+
+def test_ai_voice_effect_loads_unmutes_and_syncs_lips(qapp: QApplication, tmp_path: Path) -> None:
+    voices: list[FakeVoice] = []
+    sinks: list[FakeSink] = []
+    ai = FakeAiVoices(ai_voice_rows(tmp_path), models_dir=tmp_path)
+    config = AppConfig(models_dir=str(tmp_path), voice_pitch=7, virtual_camera=True)
+    window = make_window(
+        FakeCamera(fps=100),
+        config=config,
+        voice_factory=lambda o: voices.append(FakeVoice(o)) or voices[-1],
+        vcam_factory=lambda w, h: sinks.append(FakeSink(w, h)) or sinks[-1],
+        ai_voices=ai,
+    )
+    combo = window.voice_model_combo
+    items = [combo.itemText(i) for i in range(combo.count())]
+    assert items[:3] == ["Pitch / Timbre", "AI: Bob", "AI: Tsukuyomi-chan"]
+    assert "Add voice…" in items and not any("free voice" in t for t in items)
+    assert process_until(qapp, lambda: window.start_button.isEnabled())
+    window.start_session()
+    window.voice_checkbox.setChecked(True)
+    voice = voices[0]
+    assert voice.effect is None and not voice.muted and sinks[0].delay_s == 0.0
+
+    ai.gate = threading.Event()  # hold the load to look at the progress
+    combo.setCurrentIndex(combo.findData("bob"))
+    combo.activated.emit(combo.currentIndex())
+    assert window.config.voice_model == "bob"
+    assert voice.muted  # silence while the AI voice loads: the real voice must not leak
+    assert "Loading the AI voice" in window.voice_credit_label.text()  # visible in the row
+    assert window.voice_load_bar.isVisibleTo(window)
+    # The stage arrives from the loading thread; the bar moves by time within it.
+    assert process_until(qapp, lambda: 30 < window.voice_load_bar.value() <= 75)
+    assert "Preparing the AI voice" in window.voice_credit_label.text()
+    ai.gate.set()
+    assert process_until(qapp, lambda: voice.effect is not None)
+    assert "AI voice ready" in window.voice_credit_label.text()
+    assert not window.voice_load_bar.isVisibleTo(window)
+    effect = voice.effect
+    assert effect.voice_id == "bob" and effect.semitones == 7 and effect.similarity == 0.5
+    assert not voice.muted and sinks[0].delay_s == pytest.approx(0.5)  # lips wait for the voice
+    assert not window.timbre_slider.isEnabled() and window.similarity_slider.isEnabled()
+    window.similarity_slider.setValue(80)
+    window.pitch_slider.setValue(12)
+    assert effect.similarity == 0.8 and effect.semitones == 12
+    window.lip_sync_checkbox.setChecked(False)
+    assert sinks[0].delay_s == 0.0
+    window.lip_sync_checkbox.setChecked(True)
+
+    combo.setCurrentIndex(combo.findData("tsukuyomi-chan"))  # no index: no Similarity
+    combo.activated.emit(combo.currentIndex())
+    assert process_until(qapp, lambda: voice.effect is not None and voice.effect is not effect)
+    assert effect.closed and not window.similarity_slider.isEnabled()
+    assert "Rei Yumesaki" in window.voice_credit_label.toolTip()  # the text says "ready" first
+
+    combo.setCurrentIndex(0)  # back to Pitch / Timbre
+    combo.activated.emit(0)
+    assert voice.effect is None and sinks[0].delay_s == 0.0 and window.timbre_slider.isEnabled()
+    window.close()
+
+
+def test_ai_voice_superseded_load_is_closed(qapp: QApplication, tmp_path: Path) -> None:
+    voices: list[FakeVoice] = []
+    ai = FakeAiVoices(ai_voice_rows(tmp_path), models_dir=tmp_path)
+    config = AppConfig(models_dir=str(tmp_path), voice_model="bob")
+    window = make_window(
+        FakeCamera(fps=100),
+        config=config,
+        voice_factory=lambda o: voices.append(FakeVoice(o)) or voices[-1],
+        ai_voices=ai,
+    )
+    window.voice_checkbox.setChecked(True)
+    window.voice_checkbox.setChecked(False)  # off before the voice arrives
+    assert process_until(qapp, lambda: len(ai.created) == 1)
+    assert process_until(qapp, lambda: ai.created[0].closed)
+    window.close()
+
+
+def test_ai_voice_failure_falls_back_to_pitch_timbre(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    voices: list[FakeVoice] = []
+    ai = FakeAiVoices(ai_voice_rows(tmp_path), models_dir=tmp_path)
+    ai.fail = "CoreML exploded"
+    window = make_window(
+        FakeCamera(fps=100),
+        config=AppConfig(models_dir=str(tmp_path), voice_model="bob"),
+        voice_factory=lambda o: voices.append(FakeVoice(o)) or voices[-1],
+        ai_voices=ai,
+    )
+    window.voice_checkbox.setChecked(True)
+    assert process_until(qapp, lambda: bool(shown))
+    assert "CoreML exploded" in shown[0] and window.config.voice_model == ""
+    assert not voices[0].muted and window.voice_model_combo.currentIndex() == 0
+    window.close()
+
+
+def test_picking_an_ai_voice_offers_the_base_models_first(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import faceswap.ui.main_window as mw
+
+    asked: list[Any] = []
+    monkeypatch.setattr(mw, "confirm_download", lambda _p, specs, *a, **k: asked.append(specs))
+    ai = FakeAiVoices(ai_voice_rows(tmp_path), missing=["contentvec"], models_dir=tmp_path)
+    window = make_window(FakeCamera(fps=100), config=AppConfig(models_dir=str(tmp_path)),
+                         ai_voices=ai)  # fmt: skip
+    combo = window.voice_model_combo
+    combo.setCurrentIndex(combo.findData("bob"))
+    combo.activated.emit(combo.currentIndex())
+    assert asked == [["contentvec"]]  # declined: stays on Pitch / Timbre
+    assert window.config.voice_model == "" and combo.currentIndex() == 0
+    window.close()
+
+
+def test_add_voice_needs_consent_and_selects_the_new_voice(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import faceswap.ui.main_window as mw
+    from faceswap.ui.voice_dialog import CONSENT_TEXT, AddVoiceDialog, AddVoiceRequest
+
+    model = tmp_path / "Narrator_v2.pth"
+    model.write_bytes(b"x")
+    (tmp_path / "added_IVF_Narrator.index").write_bytes(b"x")
+    dialog = AddVoiceDialog()
+    dialog.model_edit.setText(str(model))
+    assert dialog.name_edit.text() == "Narrator v2"
+    assert dialog.index_edit.text().endswith("added_IVF_Narrator.index")  # found next to it
+    assert not dialog.ok_button.isEnabled()  # no consent yet
+    dialog.consent_checkbox.setChecked(True)
+    assert dialog.ok_button.isEnabled() and dialog.request().consent == CONSENT_TEXT
+
+    request = AddVoiceRequest(model, None, "Narrator", "me", CONSENT_TEXT)
+    monkeypatch.setattr(mw, "ask_add_voice", lambda *a, **k: request)
+    ai = FakeAiVoices(models_dir=tmp_path)
+    window = make_window(FakeCamera(fps=100), config=AppConfig(models_dir=str(tmp_path)),
+                         ai_voices=ai)  # fmt: skip
+    combo = window.voice_model_combo
+    combo.activated.emit(combo.findData("__add_voice__"))
+    assert process_until(qapp, lambda: window.config.voice_model == "narrator")
+    assert ai.added[0][2]["consent"] == CONSENT_TEXT and ai.added[0][2]["credit"] == "me"
+    assert combo.currentText() == "AI: Narrator"
+    window.close()

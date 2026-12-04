@@ -31,6 +31,7 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from faceswap.core import audio_io
 from faceswap.core.errors import FaceSwapError
 from faceswap.core.permissions import microphone_access
 
@@ -59,6 +60,15 @@ class RecordingError(FaceSwapError):
 
 def default_recordings_dir() -> Path:
     return Path.home() / "Movies" / "FaceSwap Live"
+
+
+def latest_recording(directory: Path) -> Path | None:
+    """The newest recording (by modification time) in `directory`, None if there is none."""
+    try:
+        files = [p for p in directory.glob("faceswap_*.mp4") if p.is_file()]
+    except OSError:
+        return None
+    return max(files, key=lambda p: p.stat().st_mtime, default=None)
 
 
 def new_recording_path(directory: Path, now: dt.datetime | None = None) -> Path:
@@ -107,14 +117,14 @@ class MicrophoneSource:
 
             # The real microphone even when the system input is BlackHole (D52).
             mic = real_microphone()
-            self._stream = sd.InputStream(
+            self._stream = audio_io.open_stream(
+                sd.InputStream,
                 samplerate=sr,
                 channels=self.channels,
                 dtype="float32",
                 callback=on_audio,
                 device=mic.index if mic is not None else None,
             )
-            self._stream.start()
         except Exception as exc:  # PortAudioError, no input device…
             self._stream = None
             raise RecordingError(f"Cannot open the microphone: {exc}") from exc
@@ -123,8 +133,7 @@ class MicrophoneSource:
         stream, self._stream = self._stream, None
         if stream is not None:
             try:
-                stream.stop()
-                stream.close()
+                audio_io.close_stream(stream)
             except Exception:
                 logger.exception("Closing the microphone failed")
 

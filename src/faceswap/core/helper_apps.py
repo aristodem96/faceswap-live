@@ -167,14 +167,12 @@ def refresh_audio_devices(
 ) -> bool:
     """PortAudio keeps the device list from its start: re-initialize it until `found()` (e.g.
     BlackHole is listed) or the timeout. Only while no stream of this app is open."""
-    import sounddevice as sd
+    from faceswap.core import audio_io
 
     deadline = time.monotonic() + timeout_s
     while True:
-        # sounddevice has no public "rescan"; re-initializing PortAudio through these private
-        # functions is the known workaround (checked present in sounddevice 0.5.6).
-        sd._terminate()
-        sd._initialize()
+        if not audio_io.reinitialize():  # a stream is open (e.g. a Test clip): not now
+            return found()
         if found() or time.monotonic() >= deadline:
             return found()
         time.sleep(poll_s)

@@ -22,6 +22,7 @@ from numpy.typing import NDArray
 
 from faceswap.core.errors import ModelLoadError
 from faceswap.core.models import LazyModel, import_insightface, require_files
+from faceswap.core.ort_options import session_options
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,18 @@ class FaceDetector:
         return faces
 
 
+def _no_spinning_sessions() -> None:
+    """insightface builds the detector's sessions itself, copying only some SessionOptions
+    fields (config entries are lost), from one factory: point it at ours (no spinning thread
+    pools, see ort_options). Internal API: skipped if insightface changes."""
+    try:
+        from insightface.model_zoo import coreml_cache
+    except ImportError:
+        return
+    if hasattr(coreml_cache, "_new_session_options"):
+        coreml_cache._new_session_options = session_options
+
+
 def _load_scrfd(
     model_dir: Path, det_size: int, det_thresh: float, providers: tuple[Provider, ...]
 ) -> Any:
@@ -124,6 +137,7 @@ def _load_scrfd(
         )
         app.prepare(ctx_id=0, det_size=(det_size, det_size), det_thresh=det_thresh)
         return app.det_model
+    _no_spinning_sessions()
     kwargs: dict[str, Any] = {"providers": list(providers)}
     first = providers[0] if providers else ""
     if (first[0] if isinstance(first, tuple) else first) == "CoreMLExecutionProvider":

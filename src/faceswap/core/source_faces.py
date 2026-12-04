@@ -16,6 +16,7 @@ from faceswap.core.detector import MODEL_PACK, DetectedFace, Detector
 from faceswap.core.errors import ImageReadError, ModelLoadError, NoFaceFoundError
 from faceswap.core.face_finder import ROI_SCALE, roi_box, shifted
 from faceswap.core.models import LazyModel, import_insightface, require_files
+from faceswap.core.ort_options import session_options
 from faceswap.core.tracker import IOU_MATCH, iou
 
 logger = logging.getLogger(__name__)
@@ -50,8 +51,7 @@ class FaceEmbedder:
 
         path = pack_dir / RECOGNITION_MODEL
         try:
-            options = ort.SessionOptions()
-            options.log_severity_level = 3
+            options = session_options()
             session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
             self._model = ArcFaceONNX(model_file=str(path), session=session)
         except Exception as exc:

@@ -53,6 +53,10 @@ Inside processing (M4, D23–D25):
   if exceeded); microphone blocks come from a PortAudio thread (D40).
 - **Voice thread** (PortAudio callback, D50): mic block → `PitchShifter` → BlackHole, and the
   same block to the recorder's queue while recording. Independent of the camera pipeline.
+  With an AI voice (D54) the callback only copies 512-sample blocks into / out of `RvcEffect`;
+  its **rvc-voice** worker thread runs ContentVec (CoreML GPU) + RMVPE + the voice (CPU) per
+  0.25 s block; the output is delayed by a fixed ~0.48 s. "Sync lips" delays the virtual camera
+  thread's frames by the same amount.
 - All threads are started/stopped by a single `Pipeline`/`App` controller; stop = set event → join
   with timeout → release devices.
 
@@ -117,6 +121,19 @@ Inside processing (M4, D23–D25):
 - `core/voice.py` — `PitchShifter` (streaming phase vocoder: pitch + timbre, numpy),
   `VoiceChanger` (mic → shifter → BlackHole, duplex PortAudio stream, listeners for the
   recorder), `preview_voice()` for the Test button (D50).
+- `core/rvc.py` — AI voice (D54): numpy mel / F0 helpers, `BaseModels` (ContentVec + RMVPE),
+  `Voice` (converted synthesizer + faiss index), `RvcStream` (RVC's real-time algorithm),
+  `RvcEffect` (worker thread, fixed delay), `convert_like_live()` for Test.
+- `core/rvc_export.py` — `.pth` → ONNX (PyTorch, only in a spawned child process, D57; `third_party/rvc` = vendored
+  RVC model code, MIT, with export fixes). `core/voice_library.py` — `models/voices/<id>/`
+  (voice.onnx, voice.index, voice.json), import with consent, list/remove.
+- `core/ai_voice.py` — `AiVoices` service for the window (base models once, effects, preview,
+  add voice) + download specs (ContentVec, RMVPE, the free Tsukuyomi-chan voice);
+  `ui/voice_dialog.py` — Add voice… dialog.
+- `core/coreml_cache.py` — `with_model_cache()`: a persistent CoreML compile cache per model session
+  in ~/Library/Caches/FaceSwap Live/CoreML; every CoreML session must go through it (D56).
+- `core/audio_io.py` — the only way to open/close audio streams, list devices and rescan:
+  one lock, because PortAudio is not thread-safe; Test clip record/play (D55).
 - `core/audio_volume.py` — output volume / mute of a device via CoreAudio (ctypes): the voice
   changer sets BlackHole to 100 % (D52).
 - `core/helper_apps.py` — BlackHole / OBS: installed checks, SHA256-pinned downloads,

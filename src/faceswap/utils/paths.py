@@ -12,3 +12,8 @@ def log_dir() -> Path:
 
 def log_file_path() -> Path:
     return log_dir() / "faceswap.log"
+
+
+def cache_dir() -> Path:
+    """Re-creatable files (compiled CoreML models); the usual macOS place."""
+    return Path.home() / "Library" / "Caches" / "FaceSwap Live"

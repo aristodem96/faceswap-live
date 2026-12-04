@@ -143,6 +143,21 @@ The virtual camera always sends 30 fps (the newest frame is repeated) without th
 Adds ~45 ms to the voice (about the video's own delay). Help → **Voice and Camera for Calls…**
 shows these steps in the app. Use only your own voice or that of people who agreed.
 
+### AI voice (another person's or a character's voice)
+- **Effect** next to Change voice: **Pitch / Timbre** (instant) or **AI: <voice>** (RVC v2).
+  The first AI voice asks to download two shared models (ContentVec 378 MB, RMVPE 362 MB, MIT).
+  The first start on a Mac prepares the GPU model for ~1-2 minutes (cached, later ~1 s); the call
+  gets silence until the voice is ready, never your real voice.
+- **Get a free voice (Tsukuyomi-chan)…**: an official free character voice (author's credit is
+  shown; no politics or attacks on real people).
+- **Add voice…**: pick an RVC v2 `.pth` (or a `.zip`) and its `.index` if there is one (Hugging
+  Face: search "RVC v2"); tick that it is your voice, a voice you may use, or that its owner
+  agreed. The app converts it in ~10 s.
+- **Pitch** moves your voice into the voice's range (male → female voice about +12).
+  **Similarity** (voices with an index): closer to the original voice; very high can slur.
+- The AI voice reaches the call ~0.5 s after you speak. **Sync lips** (on by default) holds the
+  virtual camera back by the same time so lips match. **Test** plays exactly what the call hears.
+
 ### Recording
 **● Record** (or key **R**) records the output with sound from the default microphone into
 `~/Movies/FaceSwap Live/faceswap_<date>_<time>.mp4`; **Recordings** shows the folder, opens it in

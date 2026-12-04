@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import html
 import logging
+import math
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -37,6 +40,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QSlider,
     QStyle,
@@ -46,6 +50,12 @@ from PySide6.QtWidgets import (
 )
 
 from faceswap.config import AppConfig
+from faceswap.core.ai_voice import (
+    TSUKUYOMI,
+    AiVoices,
+    LoadProgress,
+    install_voice_files,
+)
 from faceswap.core.cameras import CameraDevice, list_cameras
 from faceswap.core.capture import CaptureFormat
 from faceswap.core.detector import Detector
@@ -75,11 +85,13 @@ from faceswap.core.voice import (
     STEREO_MODES,
     TIMBRE_RANGE,
     VoiceChanger,
+    VoiceEffect,
     VoiceError,
     VoiceListener,
     level_to_meter,
     preview_voice,
 )
+from faceswap.core.voice_library import VoiceInfo
 from faceswap.output.recorder import (
     AudioSource,
     MicrophoneSource,
@@ -88,13 +100,14 @@ from faceswap.output.recorder import (
     RecordingStats,
     VoiceSource,
     default_recordings_dir,
+    latest_recording,
     new_recording_path,
 )
 from faceswap.output.virtual_cam import VirtualCamError, VirtualCamSink
 from faceswap.ui.bridge import CoreBridge
 from faceswap.ui.call_setup import CallSetupDialog
 from faceswap.ui.download_dialog import choose_downloads, confirm_download, download_models
-from faceswap.ui.hint_delegate import HintComboBox, set_item_hint
+from faceswap.ui.hint_delegate import WARN_COLOR, HintComboBox, set_item_hint
 from faceswap.ui.overlay import format_overlay
 from faceswap.ui.source_gallery import SourceGalleryWidget
 from faceswap.ui.swap_switch import SwapSwitch
@@ -108,6 +121,7 @@ from faceswap.ui.theme import (
     window_style,
 )
 from faceswap.ui.video_widget import VideoWidget
+from faceswap.ui.voice_dialog import ask_add_voice
 from faceswap.utils.fps import FpsMeter
 from faceswap.utils.paths import log_dir
 
@@ -132,7 +146,9 @@ Tips
   • Mask "Oval" is the safest; "Face outline" follows your jaw line.
   • "Keep my mouth" shows your real mouth: more natural speech and teeth.
   • Voice: tick "Change voice" and pick "BlackHole 2ch" as the microphone in the call app.
-    Pitch = higher/lower voice, Timbre = the voice's "size" (move both for another person).
+    Effect "Pitch / Timbre": instant; Pitch = higher/lower, Timbre = the voice's "size".
+    Effect "AI: …": another voice (~0.5 s delay); "Sync lips" delays the virtual camera to
+    match. Add your own RVC voice with "Add voice…" (only voices you may use).
     Help → Voice and Camera for Calls… explains the one-time setup (OBS, BlackHole).
 
 Use only your own face or faces of people who agreed. The swap model is for non-commercial use."""
@@ -207,11 +223,18 @@ class FrameSink(Protocol):
     device: str
     error: str | None
     frames_sent: int
+    delay_s: float  # lip sync: how long each frame is held back (M15)
 
     def start(self) -> None: ...
     def submit(self, frame: NDArray[np.uint8]) -> None: ...
     def stop(self) -> None: ...
 
+
+ADD_VOICE = "__add_voice__"  # pseudo items of the Effect combo (M15)
+AI_READY_SHOWN_S = 8.0  # how long "AI voice ready" stays in the voice row
+AI_LATE_SHOWN_S = 3.0  # "can't keep up" stays this long after the last gap in the AI voice
+READY_COLOR = "#5cc878"
+GET_FREE_VOICE = "__free_voice__"
 
 VCAM_FPS = 30.0  # steady output rate for call apps; frames are repeated in between (D38)
 
@@ -248,9 +271,15 @@ class VoiceLike(Protocol):
     timbre: float
     stereo_mode: str
     level: float  # peak sent to the virtual mic (0..1), for the level meter
+    muted: bool  # silence while the AI voice loads (the real voice must not leak, M15)
 
     @property
     def is_running(self) -> bool: ...
+    @property
+    def effect(self) -> VoiceEffect | None: ...
+    @property
+    def latency_s(self) -> float: ...
+    def set_effect(self, effect: VoiceEffect | None) -> None: ...
     def start(self) -> None: ...
     def stop(self) -> None: ...
     def add_listener(self, listener: VoiceListener) -> None: ...
@@ -259,6 +288,11 @@ class VoiceLike(Protocol):
 
 def default_voice_factory(output_name: str) -> VoiceLike:
     return VoiceChanger(output_name)
+
+
+def reveal_in_finder(path: Path) -> None:
+    """Open the file's folder in Finder with the file selected."""
+    subprocess.run(["/usr/bin/open", "-R", str(path)], check=False, capture_output=True)
 
 
 def format_duration(seconds: float) -> str:
@@ -289,6 +323,7 @@ class MainWindow(QMainWindow):
         voice_factory: Callable[[str], VoiceLike] = default_voice_factory,
         helpers: HelperApps | None = None,
         mac: MacInfo | None = None,
+        ai_voices: AiVoices | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("FaceSwap Live")
@@ -323,6 +358,15 @@ class MainWindow(QMainWindow):
             swapper=swapper,
             embedder=embedder,
         )
+        self.ai_voices = ai_voices or AiVoices(self.models.models_dir)  # M15
+        self._ai_request = 0  # AI voice loads: only the newest one is applied
+        self._ai_loading = False  # an AI voice is loading: calls and recordings get silence
+        self._ai_loading_since = 0.0  # time.monotonic() when it started
+        self._ai_stage: LoadProgress | None = None  # the current loading stage
+        self._ai_stage_since = 0.0
+        self._ai_ready_at = -AI_READY_SHOWN_S  # when it became ready ("ready" is shown a while)
+        self._ai_late_shown = False  # the voice row shows "AI voice can't keep up"
+        self._add_voice_progress: QProgressDialog | None = None
         # Real models only (tests inject fakes): offer to download missing model files.
         self._offer_downloads = detector is None and swapper is None and embedder is None
         # Real models only: tests with fake models never time anything (D45).
@@ -347,6 +391,10 @@ class MainWindow(QMainWindow):
         self.bridge.model_failed.connect(self._on_model_failed)
         self.bridge.perf_measured.connect(self._on_perf_measured)
         self.bridge.voice_test_done.connect(self._on_voice_test_done)
+        self.bridge.voice_test_recording.connect(self._on_voice_test_recording)
+        self.bridge.ai_voice_ready.connect(self._on_ai_voice_ready)
+        self.bridge.ai_voice_progress.connect(self._on_ai_voice_progress)
+        self.bridge.voice_added.connect(self._on_voice_added)
         self._model_errors_shown: set[str] = set()
 
         self.video = VideoWidget()
@@ -512,8 +560,8 @@ class MainWindow(QMainWindow):
         self.voice_checkbox = QCheckBox("Change voice")
         self.voice_checkbox.setToolTip(
             "Send your changed voice to the virtual microphone 'BlackHole 2ch': pick it as the "
-            "microphone in the call app. Works without the camera. Adds ~45 ms of delay "
-            "(about the video's own delay, so lips stay in sync)."
+            "microphone in the call app. Works without the camera. Pitch / Timbre adds ~45 ms "
+            "of delay, an AI voice ~0.5 s ('Sync lips' delays the video to match)."
         )
         self.voice_checkbox.toggled.connect(self._on_voice_toggled)
         self.voice_meter = QProgressBar()
@@ -524,6 +572,13 @@ class MainWindow(QMainWindow):
             "Level of the voice sent to BlackHole 2ch. Moves while you speak = the call app "
             "gets your changed voice when its microphone is BlackHole 2ch."
         )
+        # AI voice loading progress (M15): shown instead of nothing while the voice loads.
+        self.voice_load_bar = QProgressBar()
+        self.voice_load_bar.setRange(0, 100)
+        self.voice_load_bar.setFormat("%p%")
+        self.voice_load_bar.setFixedWidth(120)
+        self.voice_load_bar.setToolTip("Loading the AI voice: calls and recordings get silence")
+        self.voice_load_bar.hide()
         self._voice_meter_timer = QTimer(self)
         self._voice_meter_timer.setInterval(66)  # ~15 updates/s
         self._voice_meter_timer.timeout.connect(self._update_voice_meter)
@@ -538,9 +593,36 @@ class MainWindow(QMainWindow):
             "down = bigger/darker. Moving pitch and timbre together sounds like another person.",
         )
         self.timbre_slider.valueChanged.connect(self._on_voice_timbre_changed)
+        self.voice_credit_label = QLabel()
+        self.voice_credit_label.setWordWrap(False)
+        self.voice_credit_label.setOpenExternalLinks(True)
+        self.voice_model_combo = QComboBox()
+        self.voice_model_combo.setMinimumWidth(220)
+        self.voice_model_combo.setToolTip(
+            "Pitch / Timbre: your voice made higher/lower, instant.\n"
+            "AI: another person's or a character's voice (RVC), ~0.5 s delay.\n"
+            "Add voice…: your own RVC v2 voice model (only voices you may use)."
+        )
+        self._fill_voice_models()
+        self.voice_model_combo.activated.connect(self._on_voice_model_activated)
+        self.similarity_slider, self.similarity_value = self._make_slider(
+            (0, 100),
+            config.voice_similarity,
+            "How much the voice's index replaces your own accent and timbre. Higher = closer to "
+            "the original voice; very high can slur words (only for voices with an .index).",
+        )
+        self.similarity_slider.valueChanged.connect(self._on_voice_similarity_changed)
+        self.lip_sync_checkbox = QCheckBox("Sync lips")
+        self.lip_sync_checkbox.setToolTip(
+            "Hold the virtual camera's picture back by the voice's delay, so lips and voice match "
+            "in the call (needed for the AI voice: ~0.5 s). The preview here stays live."
+        )
+        self.lip_sync_checkbox.setChecked(config.voice_lip_sync)
+        self.lip_sync_checkbox.toggled.connect(self._on_lip_sync_toggled)
         self.voice_test_button = QPushButton("Test")
         self.voice_test_button.setToolTip(
-            "Record 3 seconds from the microphone, then play them changed on the speakers"
+            "Record a few seconds from the microphone, then play them changed on the speakers "
+            "(exactly what the call hears)"
         )
         self.voice_test_button.clicked.connect(self.test_voice)
         self.voice_target_combo = QComboBox()
@@ -616,16 +698,26 @@ class MainWindow(QMainWindow):
         voice_row.addWidget(QLabel("Voice:"))
         voice_row.addWidget(self.voice_checkbox)
         voice_row.addWidget(self.voice_meter)
-        voice_row.addWidget(QLabel("Pitch:"))
-        voice_row.addWidget(self.pitch_slider)
-        voice_row.addWidget(self.pitch_value)
-        voice_row.addWidget(QLabel("Timbre:"))
-        voice_row.addWidget(self.timbre_slider)
-        voice_row.addWidget(self.timbre_value)
-        voice_row.addWidget(self.voice_test_button)
+        voice_row.addWidget(QLabel("Effect:"))
+        voice_row.addWidget(self.voice_model_combo)
+        voice_row.addWidget(self.voice_load_bar)
+        voice_row.addWidget(self.voice_credit_label, stretch=1)
+        voice_row.addWidget(self.lip_sync_checkbox)
         voice_row.addWidget(QLabel("Call in:"))
         voice_row.addWidget(self.voice_target_combo)
-        voice_row.addStretch(1)
+
+        voice_row2 = QHBoxLayout()
+        voice_row2.addWidget(QLabel("Pitch:"))
+        voice_row2.addWidget(self.pitch_slider)
+        voice_row2.addWidget(self.pitch_value)
+        voice_row2.addWidget(QLabel("Timbre:"))
+        voice_row2.addWidget(self.timbre_slider)
+        voice_row2.addWidget(self.timbre_value)
+        voice_row2.addWidget(QLabel("Similarity:"))
+        voice_row2.addWidget(self.similarity_slider)
+        voice_row2.addWidget(self.similarity_value)
+        voice_row2.addWidget(self.voice_test_button)
+        voice_row2.addStretch(1)
 
         root = QVBoxLayout()
         root.addLayout(controls)
@@ -633,6 +725,7 @@ class MainWindow(QMainWindow):
         root.addLayout(source_row)
         root.addLayout(mouth_row)
         root.addLayout(voice_row)
+        root.addLayout(voice_row2)
         root.addWidget(self.accent_line)
         root.addWidget(self.video, stretch=1)
         central = QWidget()
@@ -1150,6 +1243,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Virtual camera", str(exc))
             return
         self._vcam = sink
+        self._update_lip_sync()
         self.statusBar().showMessage(f"Virtual camera on: {sink.device}", 5000)
 
     def _stop_vcam(self) -> None:
@@ -1194,6 +1288,7 @@ class MainWindow(QMainWindow):
             "(Safari/FaceTime: Control Center → Mic Mode → Standard)",
             8000,
         )
+        self._apply_voice_effect()
 
     def ensure_blackhole(self) -> bool:
         """True if BlackHole is installed; else offer to install it (file, source, size)."""
@@ -1255,20 +1350,347 @@ class MainWindow(QMainWindow):
 
     def _stop_voice(self) -> None:
         voice, self._voice = self._voice, None
+        self._ai_request += 1  # a voice still loading is dropped when it arrives
+        self._set_ai_loading(False)
         self._voice_meter_timer.stop()
         self.voice_meter.setValue(0)
         self._update_voice_controls()
         if voice is not None:
             voice.stop()
+        self._update_lip_sync()
+
+    # ------------------------------------------------------------------ AI voice (M15)
+
+    def _fill_voice_models(self) -> None:
+        combo = self.voice_model_combo
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("Pitch / Timbre", "")
+        for info in self.ai_voices.voices():
+            combo.addItem(f"AI: {info.name}", info.id)
+            tip = f"{info.sample_rate // 1000} kHz RVC v2 voice, added {info.added}"
+            if info.credit:
+                tip += f"\n{info.credit}"
+            combo.setItemData(combo.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        combo.insertSeparator(combo.count())
+        combo.addItem("Add voice…", ADD_VOICE)
+        if not self.ai_voices.tsukuyomi_installed():
+            combo.addItem("Get a free voice (Tsukuyomi-chan)…", GET_FREE_VOICE)
+        index = combo.findData(self.config.voice_model)
+        if index < 0:
+            self.config.voice_model = ""
+            index = 0
+        combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+        self._update_voice_credit()
+
+    def _selected_voice(self) -> VoiceInfo | None:
+        voice_id = self.config.voice_model
+        if not voice_id:
+            return None
+        return next((v for v in self.ai_voices.voices() if v.id == voice_id), None)
+
+    def _restore_voice_combo(self) -> None:
+        combo = self.voice_model_combo
+        combo.blockSignals(True)
+        combo.setCurrentIndex(max(combo.findData(self.config.voice_model), 0))
+        combo.blockSignals(False)
+
+    def _on_voice_model_activated(self, index: int) -> None:
+        data = self.voice_model_combo.itemData(index)
+        if data in (ADD_VOICE, GET_FREE_VOICE):
+            self._restore_voice_combo()
+            if data == ADD_VOICE:
+                self.add_voice()
+            else:
+                self.get_free_voice()
+            return
+        voice_id = str(data or "")
+        if voice_id == self.config.voice_model:
+            return
+        if voice_id and not self.ensure_ai_voice_models():
+            self._restore_voice_combo()
+            return
+        self._select_voice(voice_id)
+
+    def _select_voice(self, voice_id: str) -> None:
+        self.config.voice_model = voice_id
+        self._fill_voice_models()
+        self._update_voice_controls()
+        self._apply_voice_effect()
+
+    def ensure_ai_voice_models(self) -> bool:
+        """The two shared AI voice models are installed, else offer them (file, source, size)."""
+        missing = self.ai_voices.missing_base()
+        if not missing:
+            return True
+        if not confirm_download(
+            self,
+            missing,
+            "AI voices need two free models (downloaded once, used by every voice):",
+            title="Download AI voice models?",
+            note="Files are verified (SHA256) and saved to the models folder.",
+        ):
+            return False
+        return download_models(
+            self,
+            missing,
+            self.models.models_dir,
+            install_voice_files,
+            title="Downloading AI voice models",
+        )
+
+    def get_free_voice(self) -> None:
+        specs = [*self.ai_voices.missing_base(), TSUKUYOMI]
+        if not confirm_download(
+            self,
+            specs,
+            "A free ready voice: Tsukuyomi-chan, an anime character whose author allows using "
+            "it as a voice changer (also live). Download it?",
+            title="Get a free voice?",
+            note="Files are verified (SHA256). The author's credit is shown while the voice is "
+            "on; do not use it for politics or to attack real people (the author's terms).",
+        ):
+            return
+        if download_models(
+            self, specs, self.models.models_dir, install_voice_files, title="Downloading the voice"
+        ):
+            self._select_voice(TSUKUYOMI.name)
+
+    def add_voice(self) -> None:
+        request = ask_add_voice(self, str(Path.home() / "Downloads"))
+        if request is None:
+            return
+        progress = QProgressDialog("Converting the voice (10-30 s)…", "", 0, 0, self)
+        progress.setWindowTitle("Add voice")
+        progress.setCancelButton(None)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        self._add_voice_progress = progress
+        ai, bridge = self.ai_voices, self.bridge
+
+        def run() -> None:
+            try:
+                info = ai.add_voice(
+                    request.model,
+                    request.name,
+                    consent=request.consent,
+                    index=request.index,
+                    credit=request.credit,
+                )
+            except FaceSwapError as exc:
+                bridge.voice_added.emit(None, str(exc))
+                return
+            except Exception as exc:  # torch / faiss failures: report, keep the app alive
+                logger.exception("Adding a voice failed")
+                bridge.voice_added.emit(None, f"Cannot add the voice: {exc}")
+                return
+            bridge.voice_added.emit(info, "")
+
+        threading.Thread(target=run, name="add-voice", daemon=True).start()
+
+    def _on_voice_added(self, info: VoiceInfo | None, error: str) -> None:
+        progress = self._add_voice_progress
+        if progress is not None:
+            progress.close()
+            self._add_voice_progress = None
+        if info is None:
+            QMessageBox.warning(self, "Add voice", error or "The voice could not be added.")
+            return
+        self.statusBar().showMessage(f"Voice added: {info.name}", 5000)
+        if self.ensure_ai_voice_models():
+            self._select_voice(info.id)
+        else:
+            self._fill_voice_models()
+
+    def _apply_voice_effect(self) -> None:
+        """Pitch/Timbre right away; an AI voice loads in a worker thread (seconds; the first
+        time on a Mac ~1-2 min while CoreML compiles), the call gets silence meanwhile."""
+        self._ai_request += 1
+        voice = self._voice
+        self._update_voice_credit()
+        if voice is None:
+            return
+        voice_id = self.config.voice_model
+        if not voice_id:
+            self._set_ai_loading(False)
+            voice.set_effect(None)
+            voice.muted = False
+            self._update_lip_sync()
+            return
+        voice.muted = True  # the real voice must not reach the call while the AI one loads
+        voice.set_effect(None)
+        self._set_ai_loading(True)
+        self._update_lip_sync()
+        request, ai, bridge = self._ai_request, self.ai_voices, self.bridge
+        pitch, similarity = self.config.voice_pitch, self.config.voice_similarity / 100
+        self.statusBar().showMessage(
+            "Preparing the AI voice… (the call gets silence until it is ready; the first time "
+            "on this Mac it takes 1-2 minutes)"
+        )
+
+        def run() -> None:
+            try:
+                effect = ai.create_effect(
+                    voice_id,
+                    pitch,
+                    similarity,
+                    progress=lambda stage: bridge.ai_voice_progress.emit(request, stage),
+                )
+            except Exception as exc:  # missing/broken files, CoreML errors
+                logger.exception("Loading the AI voice failed")
+                bridge.ai_voice_ready.emit(request, None, str(exc))
+                return
+            bridge.ai_voice_ready.emit(request, effect, "")
+
+        threading.Thread(target=run, name="ai-voice-load", daemon=True).start()
+
+    def _on_ai_voice_ready(self, request: int, effect: Any, error: str) -> None:
+        voice = self._voice
+        if request != self._ai_request or voice is None:
+            if effect is not None:
+                effect.close()  # superseded (another voice picked, or Change voice off)
+            return
+        self._set_ai_loading(False)
+        if effect is None:
+            voice.muted = False
+            self.config.voice_model = ""
+            self._fill_voice_models()
+            self._update_voice_controls()
+            self.statusBar().clearMessage()
+            QMessageBox.warning(self, "AI voice", f"The AI voice could not start: {error}")
+            return
+        self._set_ai_loading(False, ready=True)
+        effect.semitones = self.config.voice_pitch  # changed while it was loading
+        effect.similarity = self.config.voice_similarity / 100
+        voice.set_effect(effect)
+        voice.muted = False
+        self._update_lip_sync()
+        synced = (
+            ", lips synced on the virtual camera"
+            if self.config.voice_lip_sync and self._vcam is not None
+            else ""
+        )
+        self.statusBar().showMessage(f"AI voice on: {voice.latency_s:.2f} s delay{synced}", 8000)
+
+    def _on_voice_similarity_changed(self, value: int) -> None:
+        self.config.voice_similarity = value
+        self.similarity_value.setText(f"{value}%")
+        voice = self._voice
+        effect = voice.effect if voice is not None else None
+        if effect is not None:
+            effect.similarity = value / 100
+
+    def _on_lip_sync_toggled(self, checked: bool) -> None:
+        self.config.voice_lip_sync = checked
+        self._update_lip_sync()
+
+    def _update_lip_sync(self) -> None:
+        """The virtual camera waits as long as the AI voice is delayed (Pitch/Timbre: no wait,
+        its 45 ms are about the video's own delay)."""
+        vcam = self._vcam
+        if vcam is None:
+            return
+        voice = self._voice
+        effect = voice.effect if voice is not None else None
+        on = self.config.voice_lip_sync and voice is not None and effect is not None
+        vcam.delay_s = voice.latency_s if on and voice is not None else 0.0
+
+    def _set_ai_loading(self, loading: bool, *, ready: bool = False) -> None:
+        """Loading: a busy voice meter + an orange note with the seconds waited. Ready: a green
+        note for a few seconds, so it is clear when speaking / recording works."""
+        if loading and not self._ai_loading:
+            self._ai_loading_since = time.monotonic()
+            self._ai_stage = None
+            self.voice_load_bar.setValue(0)
+        self._ai_loading = loading
+        if ready:
+            self._ai_ready_at = time.monotonic()
+            QTimer.singleShot(int(AI_READY_SHOWN_S * 1000) + 100, self, self._update_voice_credit)
+        self.voice_load_bar.setVisible(loading)
+        self._update_voice_credit()
+
+    def _on_ai_voice_progress(self, request: int, stage: LoadProgress) -> None:
+        if request == self._ai_request and self._ai_loading:
+            self._ai_stage, self._ai_stage_since = stage, time.monotonic()
+            self._update_ai_progress()
+
+    def _update_ai_progress(self) -> None:
+        """Within a stage the bar moves by time (no real progress inside a model load): fast
+        at first, then slower, never past the stage's end until the next stage arrives."""
+        stage = self._ai_stage
+        if stage is not None:
+            elapsed = time.monotonic() - self._ai_stage_since
+            done = 1.0 - math.exp(-elapsed / max(stage.expected_s, 0.1))
+            value = stage.start + (stage.end - stage.start) * done
+            self.voice_load_bar.setValue(max(self.voice_load_bar.value(), int(value * 100)))
+        self._update_voice_credit()
+
+    def _update_voice_credit(self) -> None:
+        info = self._selected_voice()
+        credit = info.credit if info is not None else ""
+        # Shown in the voice row (the status bar is overwritten by other messages).
+        if self._ai_loading:
+            waited = int(time.monotonic() - self._ai_loading_since)
+            step = self._ai_stage.text if self._ai_stage is not None else "Loading the AI voice"
+            self.voice_credit_label.setText(
+                f"<b style='color:{WARN_COLOR.name()}'>{html.escape(step)}… {waited} s: "
+                "silence until ready, don't record yet</b>"
+            )
+            self.voice_credit_label.setToolTip(
+                "Calls and recordings get silence (never your real voice) until the AI voice "
+                "is ready: usually a few seconds, up to 1-2 minutes when macOS has to prepare "
+                "it again."
+            )
+            return
+        if self._ai_voice_late():
+            self.voice_credit_label.setText(
+                f"<b style='color:{WARN_COLOR.name()}'>AI voice can't keep up: the sound breaks "
+                "up. Close other apps or turn off heavy face options</b>"
+            )
+            self.voice_credit_label.setToolTip(
+                "The Mac is too busy to make the AI voice in real time, so calls hear gaps. "
+                "Occlusion mask, enhancer and other apps (browser video, screen recording) take "
+                "the same processor cores."
+            )
+            return
+        if self._voice is not None and time.monotonic() - self._ai_ready_at < AI_READY_SHOWN_S:
+            self.voice_credit_label.setText(
+                f"<b style='color:{READY_COLOR}'>✓ AI voice ready: speak, record, call</b>"
+            )
+            self.voice_credit_label.setToolTip(credit)
+            return
+        self.voice_credit_label.setText(
+            f"<small>{html.escape(credit[:90] + ('…' if len(credit) > 90 else ''))}</small>"
+            if credit
+            else ""
+        )
+        self.voice_credit_label.setToolTip(credit)
 
     def _update_voice_meter(self) -> None:
         voice = self._voice
+        if self._ai_loading:
+            self._update_ai_progress()
+            return
         self.voice_meter.setValue(level_to_meter(voice.level) if voice is not None else 0)
+        late = self._ai_voice_late()
+        if late != self._ai_late_shown:
+            self._ai_late_shown = late
+            self._update_voice_credit()
+
+    def _ai_voice_late(self) -> bool:
+        effect = self._voice.effect if self._voice is not None else None
+        is_late = getattr(effect, "is_late", None)
+        return bool(is_late(AI_LATE_SHOWN_S)) if callable(is_late) else False
 
     def _on_voice_pitch_changed(self, value: int) -> None:
         self.config.voice_pitch = value
-        if self._voice is not None:
-            self._voice.semitones = value
+        voice = self._voice
+        if voice is not None:
+            voice.semitones = value
+            if voice.effect is not None:
+                voice.effect.semitones = value
         self._update_voice_labels()
 
     def _on_voice_timbre_changed(self, value: int) -> None:
@@ -1284,39 +1706,72 @@ class MainWindow(QMainWindow):
             self._voice.stereo_mode = mode
 
     def _update_voice_controls(self) -> None:
-        """Pitch, Timbre, Test and Call in only matter while "Change voice" is on."""
+        """The voice model, Pitch, Timbre, Test and Call in only matter while "Change voice"
+        is on; Timbre only for Pitch / Timbre, Similarity only for an AI voice with an index,
+        Sync lips only for an AI voice."""
         on = self._voice is not None
+        info = self._selected_voice()
+        ai = info is not None
+        has_index = info is not None and info.index_path(self.models.models_dir) is not None
         for widget in (
+            self.voice_model_combo,
             self.pitch_slider,
             self.pitch_value,
-            self.timbre_slider,
-            self.timbre_value,
             self.voice_test_button,
             self.voice_target_combo,
             self.voice_meter,
         ):
             widget.setEnabled(on)
+        for widget in (self.timbre_slider, self.timbre_value):
+            widget.setEnabled(on and not ai)
+        for widget in (self.similarity_slider, self.similarity_value):
+            widget.setEnabled(on and has_index)
+        self.lip_sync_checkbox.setEnabled(on and ai)
+        self.pitch_slider.setToolTip(
+            "AI voice: moves your pitch into the voice's range (a male voice → a female voice: "
+            "about +12; female → male: about -12)"
+            if ai
+            else "Pitch in semitones: higher or lower voice"
+        )
 
     def _update_voice_labels(self) -> None:
         self.pitch_value.setText(f"{self.pitch_slider.value():+d}")
         self.timbre_value.setText(f"{self.timbre_slider.value():+d}")
+        self.similarity_value.setText(f"{self.similarity_slider.value()}%")
 
     def test_voice(self) -> None:
-        """Record 3 s, play them changed on the speakers (background thread)."""
+        """Record a few seconds, play them changed on the speakers (background thread)."""
+        voice_id = self.config.voice_model
+        if voice_id and not self.ensure_ai_voice_models():
+            return
         self.voice_test_button.setEnabled(False)
-        self.voice_test_button.setText("Speak…")
+        # An AI voice may need to load first (the first time on a Mac: 1-2 min).
+        self.voice_test_button.setText("Wait…" if voice_id else "Speak…")
         pitch, timbre = self.config.voice_pitch, self.config.voice_timbre
-        bridge = self.bridge
+        similarity = self.config.voice_similarity / 100
+        bridge, ai = self.bridge, self.ai_voices
 
         def run() -> None:
             try:
-                preview_voice(pitch, timbre)
-            except VoiceError as exc:
+                if voice_id:
+                    ai.preview(
+                        voice_id, pitch, similarity, on_record=bridge.voice_test_recording.emit
+                    )
+                else:
+                    preview_voice(pitch, timbre)
+            except FaceSwapError as exc:
                 bridge.voice_test_done.emit(str(exc))
+                return
+            except Exception as exc:  # PortAudio / model errors in the AI preview
+                logger.exception("Voice test failed")
+                bridge.voice_test_done.emit(f"Voice test failed: {exc}")
                 return
             bridge.voice_test_done.emit("")
 
         threading.Thread(target=run, name="voice-test", daemon=True).start()
+
+    def _on_voice_test_recording(self) -> None:
+        self.voice_test_button.setText("Speak…")
 
     def _on_voice_test_done(self, error: str) -> None:
         self.voice_test_button.setEnabled(True)
@@ -1364,7 +1819,14 @@ class MainWindow(QMainWindow):
         self._recorder = recorder
         self._show_recording(True)
         self._record_timer.start()
-        self.statusBar().showMessage(f"Recording to {path}", 5000)
+        if self._ai_loading and self.config.record_audio:
+            self.statusBar().showMessage(
+                "Recording. The AI voice is still loading: the sound stays silent until it is "
+                "ready",
+                8000,
+            )
+        else:
+            self.statusBar().showMessage(f"Recording to {path}", 5000)
 
     def _stop_recording(self) -> None:
         recorder, self._recorder = self._recorder, None
@@ -1419,7 +1881,11 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, "Recordings", f"Cannot open {directory}: {exc}")
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
+        latest = latest_recording(directory)
+        if latest is not None:
+            reveal_in_finder(latest)  # the newest file selected: old ones are not mixed up
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
 
     def _choose_recordings_dir(self) -> None:
         directory = QFileDialog.getExistingDirectory(

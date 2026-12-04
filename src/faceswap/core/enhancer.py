@@ -22,8 +22,10 @@ import numpy as np
 from numpy.typing import NDArray
 
 from faceswap.core.align import umeyama_similarity
+from faceswap.core.coreml_cache import with_model_cache
 from faceswap.core.errors import ModelLoadError
 from faceswap.core.models import LazyModel, require_files
+from faceswap.core.ort_options import session_options
 from faceswap.core.swapper import COREML_OPTIONS, FloatArray, Frame, Matrix, Provider, paste_back
 from faceswap.core.system_info import ANY_APPLE_SILICON, TIER_MAX, TIER_PRO, Requirement
 
@@ -141,10 +143,11 @@ class OnnxFaceEnhancer:
 
         t0 = time.perf_counter()
         try:
-            options = ort.SessionOptions()
-            options.log_severity_level = 3
+            options = session_options()
             if providers is None:
                 providers = [("CoreMLExecutionProvider", COREML_OPTIONS), "CPUExecutionProvider"]
+            # Loaded from bytes (see _coreml_ready_bytes): the variant names that change.
+            providers = with_model_cache(providers, model_path, variant="weights-not-inputs-v1")
             self._session = ort.InferenceSession(
                 _coreml_ready_bytes(model_path), options, providers=providers
             )

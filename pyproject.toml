@@ -7,12 +7,14 @@ requires-python = ">=3.11,<3.12"
 dependencies = [
     "av>=18.1.1",
     "certifi>=2026.11.20",
+    "faiss-cpu>=1.16",
     "insightface>=2.1",
     "numpy>=2.4.6",
     "onnxruntime>=1.32.0",
     "pyside6>=6.12.1",
     "pyvirtualcam>=0.15.0",
     "sounddevice>=0.5.6",
+    "torch>=2.15",
 ]
 
 [project.scripts]
@@ -30,6 +32,8 @@ module-name = "faceswap"
 line-length = 100
 target-version = "py311"
 src = ["src", "tests", "scripts"]
+# Vendored RVC model code (MIT), kept close to upstream (DECISIONS D54).
+extend-exclude = ["src/faceswap/third_party"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
@@ -47,8 +51,21 @@ warn_unreachable = true
 
 [[tool.mypy.overrides]]
 # Third-party libs without type stubs.
-module = ["cv2.*", "insightface.*", "onnxruntime.*", "pyvirtualcam.*", "sounddevice.*"]
+module = [
+    "cv2.*",
+    "faiss.*",
+    "insightface.*",
+    "onnxruntime.*",
+    "pyvirtualcam.*",
+    "scipy.*",
+    "sounddevice.*",
+]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Vendored RVC model code (MIT), kept close to upstream (DECISIONS D54).
+module = ["faceswap.third_party.*"]
+ignore_errors = true
 
 # ---------------------------------------------------------------- pytest
 [tool.pytest.ini_options]

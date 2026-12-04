@@ -24,11 +24,12 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
 
+from faceswap.core import audio_io
 from faceswap.core.audio_volume import ensure_full_output_volume
 from faceswap.core.errors import FaceSwapError
 from faceswap.core.permissions import microphone_access
@@ -196,11 +197,9 @@ class AudioDevice:
 
 
 def list_audio_devices() -> list[AudioDevice]:
-    import sounddevice as sd
-
     return [
         AudioDevice(i, str(d["name"]), int(d["max_input_channels"]), int(d["max_output_channels"]))
-        for i, d in enumerate(sd.query_devices())
+        for i, d in enumerate(audio_io.query_devices())
     ]
 
 
@@ -244,7 +243,7 @@ def default_input_device() -> AudioDevice | None:
         index = sd.default.device[0]
         if index is None or index < 0:
             return None
-        info = sd.query_devices(index)
+        info = audio_io.query_devices(index)
     except Exception:
         return None
     return AudioDevice(
@@ -255,10 +254,24 @@ def default_input_device() -> AudioDevice | None:
     )
 
 
-class VoiceChanger:
-    """Default microphone → PitchShifter → virtual mic output (duplex PortAudio stream).
+class VoiceEffect(Protocol):
+    """A streaming effect the voice changer can run instead of the PitchShifter (the AI voice,
+    core.rvc.RvcEffect): any block size in, as many samples out, delayed by `latency`."""
 
-    `start()` raises VoiceError. `semitones`/`timbre` can change while running. Listeners (the
+    latency: int
+    semitones: float
+    similarity: float
+
+    def process(self, block: NDArray[np.float32]) -> NDArray[np.float32]: ...
+    def close(self) -> None: ...
+
+
+class VoiceChanger:
+    """Real microphone → effect → virtual mic output (duplex PortAudio stream).
+
+    The effect is the PitchShifter, or an AI voice set with `set_effect` (M15). While `muted`
+    (the AI voice is still loading) the virtual mic gets silence: the real voice must not leak
+    into a call. `start()` raises VoiceError. Settings can change while running. Listeners (the
     recorder) get each processed block with the microphone time of its first sample.
     """
 
@@ -287,6 +300,26 @@ class VoiceChanger:
         self.level = 0.0  # peak of what goes to the virtual mic, with decay (level meter)
         self._was_active = False
         self._in_latency = 0.0
+        self._effect: VoiceEffect | None = None
+        self.muted = False
+
+    @property
+    def effect(self) -> VoiceEffect | None:
+        return self._effect
+
+    def set_effect(self, effect: VoiceEffect | None) -> None:
+        """Use `effect` (None = Pitch/Timbre). The previous effect is closed. Any thread."""
+        old, self._effect = self._effect, effect  # the audio thread reads it once per block
+        if old is not None and old is not effect:
+            old.close()
+
+    @property
+    def latency_s(self) -> float:
+        """Delay the effect adds to the voice (lip sync delays the video by as much)."""
+        effect = self._effect
+        if effect is not None:
+            return effect.latency / self.sample_rate
+        return self.shifter.latency / self.sample_rate if self.shifter.active else 0.0
 
     @property
     def semitones(self) -> float:
@@ -343,7 +376,8 @@ class VoiceChanger:
         self._out_channels = min(2, output.outputs)
         self.shifter.reset()
         try:
-            stream = sd.Stream(
+            stream = audio_io.open_stream(
+                sd.Stream,
                 samplerate=self.sample_rate,
                 blocksize=BLOCK,
                 device=(mic.index, output.index),
@@ -352,7 +386,6 @@ class VoiceChanger:
                 latency=(STREAM_LATENCY_S, STREAM_LATENCY_S),
                 callback=self._on_audio,
             )
-            stream.start()
         except Exception as exc:  # PortAudioError: device busy, unsupported rate…
             raise VoiceError(f"Cannot open {mic.name} → {output.name}: {exc}") from exc
         self._in_latency = float(stream.latency[0])  # mic → callback, seconds
@@ -367,13 +400,12 @@ class VoiceChanger:
     def stop(self) -> None:
         stream, self._stream = self._stream, None
         self.level = 0.0
-        if stream is None:
-            return
-        try:
-            stream.stop()
-            stream.close()
-        except Exception:
-            logger.exception("Closing the voice stream failed")
+        if stream is not None:
+            try:
+                audio_io.close_stream(stream)
+            except Exception:
+                logger.exception("Closing the voice stream failed")
+        self.set_effect(None)
 
     def _on_audio(self, indata: Any, outdata: Any, frames: int, _time: Any, status: Any) -> None:
         """PortAudio thread: mic block → changed voice → every output channel + listeners."""
@@ -382,21 +414,27 @@ class VoiceChanger:
             logger.debug("Voice stream status: %s", status)
         mono = np.asarray(indata, np.float32)[:, 0]
         shifter = self.shifter
-        active = shifter.active
-        if active:
+        effect = self._effect  # read once: the UI thread may swap it
+        delay = 0
+        if effect is not None:
+            voice = np.clip(effect.process(mono), -1.0, 1.0)
+            delay = effect.latency
+        elif shifter.active:
             voice = np.clip(shifter.process(mono), -1.0, 1.0)
+            delay = shifter.latency
         else:
             # Bypass at 0/0: the plain microphone, no vocoder colour and no added delay.
             if self._was_active:
                 shifter.reset()  # a later change starts from silence, not stale audio
             voice = mono
-        self._was_active = active
+        self._was_active = effect is None and shifter.active
+        if self.muted:
+            voice = np.zeros_like(mono)
         fill_channels(voice, outdata, self.stereo_mode)
         peak = float(np.abs(voice).max()) if len(voice) else 0.0
         self.level = max(peak, self.level * METER_DECAY)
         listeners = self._listeners
         if listeners:
-            delay = shifter.latency if active else 0
             t_first = time.perf_counter_ns() - int(
                 ((frames + delay) / self.sample_rate + self._in_latency) * 1e9
             )
@@ -426,19 +464,9 @@ def preview_voice(semitones: float, timbre: float, seconds: float = PREVIEW_S) -
     (the speakers: no feedback loop, unlike live monitoring). Blocking; run in a thread."""
     if microphone_access().blocked:
         raise VoiceError("No access to the microphone (System Settings → Privacy & Security).")
-    import sounddevice as sd
-
     try:
         mic = real_microphone()
-        recorded = sd.rec(
-            int(seconds * SAMPLE_RATE),
-            samplerate=SAMPLE_RATE,
-            channels=1,
-            dtype="float32",
-            device=mic.index if mic is not None else None,
-        )
-        sd.wait()
-        sd.play(change_voice(recorded[:, 0], semitones, timbre), SAMPLE_RATE)
-        sd.wait()
+        recorded = audio_io.record_clip(seconds, SAMPLE_RATE, mic.index if mic else None)
+        audio_io.play_clip(change_voice(recorded, semitones, timbre), SAMPLE_RATE)
     except Exception as exc:  # PortAudioError: no device, device busy…
         raise VoiceError(f"Voice test failed: {exc}") from exc

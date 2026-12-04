@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import numpy as np
@@ -261,3 +262,46 @@ def test_fill_channels_modes() -> None:
     mono = np.zeros((3, 1), np.float32)
     fill_channels(v, mono, STEREO_MAC_APPS)
     np.testing.assert_array_equal(mono[:, 0], v)
+
+
+class FakeEffect:
+    latency = 24_000
+    semitones = 0.0
+    similarity = 0.5
+
+    def __init__(self) -> None:
+        self.closed = False
+        self.blocks = 0
+
+    def process(self, block: np.ndarray) -> np.ndarray:
+        self.blocks += 1
+        return np.full_like(block, 0.25)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_ai_effect_replaces_the_vocoder_and_mute_gives_silence() -> None:
+    changer = VoiceChanger(devices=lambda: DEVICES)
+    got: list[int] = []
+    changer.add_listener(lambda block, t: got.append(t))
+    indata = harmonic(200, 0.02)[:512, None]
+    outdata = np.zeros((512, 2), np.float32)
+    assert changer.latency_s == 0.0  # plain microphone
+    effect = FakeEffect()
+    changer.set_effect(effect)
+    assert changer.latency_s == pytest.approx(0.5)
+    before = time.perf_counter_ns()
+    changer._on_audio(indata, outdata, 512, None, None)
+    # The recorder places the block 0.5 s (effect) + 10.7 ms (block) before "now".
+    assert got[0] == pytest.approx(before - (24_000 + 512) / 48_000 * 1e9, abs=5e6)
+    assert effect.blocks == 1 and np.allclose(outdata[:, 0], 0.25)
+    assert np.allclose(outdata[:, 1], -0.25)  # still opposite phase for Mac apps
+    changer.muted = True  # the AI voice is loading: nothing of the real voice gets out
+    changer._on_audio(indata, outdata, 512, None, None)
+    assert not outdata.any() and effect.blocks == 2  # keeps the effect's state running
+    other = FakeEffect()
+    changer.set_effect(other)
+    assert effect.closed and not other.closed
+    changer.stop()  # stop closes the effect too
+    assert other.closed and changer.effect is None
