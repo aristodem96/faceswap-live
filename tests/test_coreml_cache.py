@@ -31,6 +31,7 @@ def test_same_session_same_directory_other_setups_their_own(tmp_path: Path) -> N
     assert Path(first).is_dir() and Path(first).name.startswith("swap-")
     others = {folder(ANE), folder(fixed_dims={"time": 100}), folder(variant="bytes")}
     assert first not in others and len(others) == 3
+    assert folder({**GPU, "SpecializationStrategy": "FastPrediction"}) == first  # load-time hint
     model.write_bytes(b"model v2")  # a replaced model file must not reuse the old compile
     os.utime(model, ns=(1, 1))
     assert folder() != first

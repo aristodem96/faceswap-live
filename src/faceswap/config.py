@@ -49,10 +49,14 @@ class AppConfig:
     mask_shape: str = "oval"  # core.swapper.MASK_SHAPES: oval | outline | parsing (D34, D48)
     occlusion_mask: bool = False  # XSeg: hands/objects in front of the face stay visible (D48)
     color_match: bool = False  # swapped face takes the camera face's colors/brightness (D48)
+    sharpen: int = 30  # % unsharp mask on the swapped face (D59), 0-100
+    combine_same_person: bool = True  # average the photos of the selected person (D59)
     # Mouth mask (M5): keep the real mouth over the swapped face.
     mouth_mask: bool = False
     mouth_mask_size: int = 130  # % of the lip contour (100 = exactly the lips), 100-250
     mouth_mask_blur: int = 15  # soft edge, % of the mouth width, 0-50
+    eyes_mask: bool = False  # keep the real eyes over the swapped face (D60)
+    low_light_hint_closed: bool = False  # "add light" hint closed once → never shown again (D60)
     # Face enhancer (M7): "off" or core.enhancer.ENHANCERS id; blend strength in %.
     enhancer: str = "off"
     enhance_strength: int = 70

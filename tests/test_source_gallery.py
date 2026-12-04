@@ -59,3 +59,30 @@ def test_remove_keeps_or_moves_selection(tmp_path: Path) -> None:
     assert g.selected is not None and g.selected.path.name == "1.png"
     g.remove(0)
     assert g.selected is None and len(g) == 0
+
+
+def person(path: Path, *components: tuple[int, float]) -> SourceFace:
+    """A face whose embedding mixes the given (axis, weight) directions, normalized."""
+    vector = np.zeros(512, np.float32)
+    for axis, weight in components:
+        vector[axis] = weight
+    vector /= np.linalg.norm(vector)
+    return SourceFace(path, vector, np.zeros((96, 96, 3), np.uint8), 1)
+
+
+def test_identity_averages_the_photos_of_the_selected_person(tmp_path: Path) -> None:
+    g = SourceGallery()
+    a1 = person(tmp_path / "a1.png", (0, 1.0), (1, 0.6))  # person A, two angles
+    a2 = person(tmp_path / "a2.png", (0, 1.0), (2, 0.6))
+    b = person(tmp_path / "b.png", (5, 1.0))  # someone else
+    for f in (a1, a2, b):
+        g.add(f)
+    assert g.same_person(0) == [0, 1] and g.same_person(2) == [2]
+    combined = g.identity()
+    assert combined is not None and combined.path == a1.path
+    assert np.isclose(np.linalg.norm(combined.embedding), 1.0)
+    expected = (a1.embedding + a2.embedding) / np.linalg.norm(a1.embedding + a2.embedding)
+    assert np.allclose(combined.embedding, expected)
+    assert g.identity(combine=False) is a1  # off: the photo as is
+    g.select(2)
+    assert g.identity() is b  # nobody else looks like B

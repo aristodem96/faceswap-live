@@ -106,6 +106,8 @@ uv run python -m faceswap
 | **Hands in front** | A hand, cup or microphone in front of your face stays visible instead of being painted over (~0-2 fps). |
 | **Match color** | The swapped face takes your camera face's brightness and white balance: no seam at the neck. Free. |
 | **Keep my mouth** | Shows your real mouth: natural speech and teeth. |
+| **Sharpen** | Brings back fine detail the swap model softens (eyes, teeth, skin). Free. |
+| **Combine** | Photos of the same person in the gallery become one, more accurate face. |
 | **Enhance** | Re-renders the face sharper. GPEN ≈ −40 % FPS, GFPGAN ≈ −70 %. Best for recordings. |
 | **Overlay** / Show faces | Debug info and face boxes in the preview only (never in the output). |
 

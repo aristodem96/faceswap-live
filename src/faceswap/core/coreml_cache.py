@@ -37,6 +37,9 @@ def coreml_cache_root() -> Path:
     return cache_dir() / CACHE_SUBDIR
 
 
+LOAD_TIME_KEYS = frozenset({"ModelCacheDirectory", "SpecializationStrategy"})
+
+
 def session_cache_dir(
     model_path: Path,
     coreml_options: Mapping[str, str],
@@ -50,7 +53,8 @@ def session_cache_dir(
 
     path = model_path.resolve()
     stat = path.stat()
-    options = {k: str(v) for k, v in coreml_options.items() if k != "ModelCacheDirectory"}
+    # Load-time hints don't change the compiled model: caches made before stay valid.
+    options = {k: str(v) for k, v in coreml_options.items() if k not in LOAD_TIME_KEYS}
     signature = {
         "model": str(path),
         "size": stat.st_size,

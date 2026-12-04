@@ -39,7 +39,7 @@ from numpy.typing import NDArray
 
 from faceswap.core.coreml_cache import is_cached, with_model_cache
 from faceswap.core.errors import FaceSwapError, ModelNotFoundError
-from faceswap.core.ort_options import session_options
+from faceswap.core.ort_options import coreml_options, session_options
 
 logger = logging.getLogger(__name__)
 
@@ -182,7 +182,7 @@ CPU: Providers = ("CPUExecutionProvider",)
 
 
 # CoreML on the GPU; the compiled model is cached on disk (the first compile takes ~75 s, D56).
-COREML_GPU_OPTIONS = {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}
+COREML_GPU_OPTIONS = coreml_options("CPUAndGPU")
 COREML_GPU: Providers = (("CoreMLExecutionProvider", COREML_GPU_OPTIONS), "CPUExecutionProvider")
 
 

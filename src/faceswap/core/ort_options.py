@@ -13,6 +13,10 @@ from __future__ import annotations
 from typing import Any
 
 SPIN_KEYS = ("session.intra_op.allow_spinning", "session.inter_op.allow_spinning")
+# CoreML's "SpecializationStrategy": "FastPrediction" was tried (D59): one model alone got faster
+# (HyperSwap on the Neural Engine 66 → 56 ms), but the full pipeline lost 2-2.5 fps in both
+# modes (detector, masks and swap share the GPU / Neural Engine). Left at Apple's default.
+SPECIALIZATION: dict[str, str] = {}
 
 
 def session_options() -> Any:
@@ -24,3 +28,9 @@ def session_options() -> Any:
     for key in SPIN_KEYS:
         options.add_session_config_entry(key, "0")
     return options
+
+
+def coreml_options(compute_units: str) -> dict[str, str]:
+    """CoreML execution provider options used by every model: MLProgram on `compute_units`
+    ("CPUAndGPU", "CPUAndNeuralEngine", "CPUOnly")."""
+    return {"ModelFormat": "MLProgram", "MLComputeUnits": compute_units, **SPECIALIZATION}

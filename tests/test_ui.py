@@ -428,6 +428,9 @@ def test_gallery_select_remove_and_hotkeys(qapp: QApplication, tmp_path: Any) ->
     window = make_window(FakeCamera())
     paths = [write_photo(tmp_path, f"{name}.png") for name in ("a", "b", "c")]
     load_faces(qapp, window, paths)
+    # The fake embedder gives every photo the same face: "Combine" merges them (D59).
+    assert window.source_label.text() == "c.png + 2 more of this person"
+    window.combine_checkbox.setChecked(False)  # the rest checks the gallery itself
     # A user load selects each added face → the last one.
     assert window._source is not None and window._source.path == paths[2]
     assert window.gallery_widget.count() == 3 and window.source_label.text() == "c.png"
@@ -1374,3 +1377,25 @@ def test_add_voice_needs_consent_and_selects_the_new_voice(
     assert ai.added[0][2]["consent"] == CONSENT_TEXT and ai.added[0][2]["credit"] == "me"
     assert combo.currentText() == "AI: Narrator"
     window.close()
+
+
+def test_low_light_hint_shows_once_and_closing_it_is_forever(qapp: QApplication) -> None:
+    from faceswap.core.camera_watch import SlowCameraWatch
+    from faceswap.core.capture import CaptureFormat
+    from faceswap.core.session import SessionStats
+
+    class SlowSession:
+        def stats(self) -> SessionStats:
+            return SessionStats(15.0, 15.0, 0, CaptureFormat(1280, 720, 30.0))
+
+    window = make_window(FakeCamera())
+    window._session = SlowSession()  # type: ignore[assignment]
+    window._camera_watch = SlowCameraWatch(hold_s=0.0)
+    window._check_camera_speed()
+    assert not window.light_hint.isHidden() and "15 fps" in window.light_hint_label.text()
+    window._close_light_hint()
+    assert window.light_hint.isHidden() and window.config.low_light_hint_closed
+    window._camera_watch = SlowCameraWatch(hold_s=0.0)  # next session, still dark
+    window._check_camera_speed()
+    assert window.light_hint.isHidden()  # never again
+    window._session = None

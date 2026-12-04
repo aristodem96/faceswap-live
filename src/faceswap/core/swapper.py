@@ -33,7 +33,7 @@ from faceswap.core.align import align_face
 from faceswap.core.coreml_cache import with_model_cache
 from faceswap.core.errors import ModelLoadError
 from faceswap.core.models import require_files
-from faceswap.core.ort_options import session_options
+from faceswap.core.ort_options import coreml_options, session_options
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ HYPERSWAP_FILE = "hyperswap_1a_256.onnx"
 HYPERSWAP_SIZE = 256
 # Measured (D18, D20): MLProgram on GPU — FP32 66 ms, FP16 56 ms (same quality); NeuralNetwork
 # 91 ms; Neural Engine 120 ms (FP16) / 298 ms (FP32); CPU EP 732 ms.
-COREML_OPTIONS = {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}
+COREML_OPTIONS = coreml_options("CPUAndGPU")
 
 FloatArray = NDArray[np.float32]
 Provider = str | tuple[str, dict[str, str]]
@@ -149,12 +149,27 @@ def paste_back(
     shifted[0, 2] -= x0
     shifted[1, 2] -= y0
     size = (x1 - x0, y1 - y0)
-    face_roi = cv2.warpAffine(face, shifted, size, flags=cv2.INTER_LINEAR, borderValue=0)
+    # Cubic: the model's 256 px face is usually scaled up a little; sharper than linear at the
+    # same cost (0.18 vs 0.17 ms; Lanczos 3 ms). The mask stays linear (smooth anyway).
+    face_roi = cv2.warpAffine(face, shifted, size, flags=cv2.INTER_CUBIC, borderValue=0)
     alpha = cv2.warpAffine(mask, shifted, size, flags=cv2.INTER_LINEAR, borderValue=0)
-    alpha = alpha[..., None]
     roi = frame[y0:y1, x0:x1]
-    blended = alpha * face_roi.astype(np.float32) + (1.0 - alpha) * roi.astype(np.float32)
-    roi[:] = np.clip(blended + 0.5, 0, 255).astype(np.uint8)
+    # alpha * face + (1 - alpha) * camera in one OpenCV pass (rounded, uint8): ~3x faster than
+    # the float32 numpy blend of the whole ROI.
+    roi[:] = cv2.blendLinear(face_roi, roi, alpha, 1.0 - alpha)
+
+
+SHARPEN_SIGMA_AT_256 = 1.0  # unsharp-mask radius: fine detail (eyes, lashes, teeth, skin)
+
+
+def sharpen(face: Frame, amount: float) -> Frame:
+    """Unsharp mask on a swapped crop: face + amount * (face - blurred). ~0.15 ms at 256 px.
+    The swap models' output is slightly soft; this brings back fine detail without the cost of
+    an enhancer model."""
+    if amount <= 0:
+        return face
+    blurred = cv2.GaussianBlur(face, (0, 0), SHARPEN_SIGMA_AT_256 * face.shape[0] / 256)
+    return np.asarray(cv2.addWeighted(face, 1.0 + amount, blurred, -amount, 0), dtype=np.uint8)
 
 
 def swap_face(swapper: Swapper, frame: Frame, kps: FloatArray, latent: FloatArray) -> None:

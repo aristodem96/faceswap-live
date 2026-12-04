@@ -22,14 +22,14 @@ from numpy.typing import NDArray
 
 from faceswap.core.errors import ModelLoadError
 from faceswap.core.models import LazyModel, import_insightface, require_files
-from faceswap.core.ort_options import session_options
+from faceswap.core.ort_options import coreml_options, session_options
 
 logger = logging.getLogger(__name__)
 
 MODEL_PACK = "buffalo_l"  # subdirectory of the models dir (scripts/download_models.py)
 DETECTION_MODEL = "det_10g.onnx"
 DEFAULT_DET_SIZE = 320
-COREML_OPTIONS = {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndNeuralEngine"}
+COREML_OPTIONS = coreml_options("CPUAndNeuralEngine")
 Provider = str | tuple[str, dict[str, str]]
 DEFAULT_PROVIDERS: tuple[Provider, ...] = (
     ("CoreMLExecutionProvider", COREML_OPTIONS),

@@ -767,3 +767,69 @@ most every 10 s.
 real time): voice block median 287 → 194 ms, p95 438 → 229 ms, blocks over the 250 ms budget
 89 % → 0 %; face output 10.2 → 12.6 fps. Fewer threads per session (4/6) was slower than the
 default count with spinning off.
+
+## D59. Faster per-face CPU work, Sharpen, combined identity (2026-12-04, M16)
+User: real-time video matters most; asked for both speed and quality.
+**Measured first** (M3 Pro, HyperSwap 1a, occlusion + color match, synthetic camera): Low
+latency 16.9 fps, the swap stage 56 ms of which the model is ~41 ms. CPU parts per face: color
+match 4.1 ms (numpy float LAB), paste-back 1.7 ms (float32 blend), the rest < 0.5 ms.
+- **Color match in OpenCV**: `meanStdDev` with the mask on uint8 LAB and one `cv2.transform`
+  (per-channel affine, saturating) → 0.55 ms, output identical (max diff 0).
+- **Paste-back with `cv2.blendLinear`** → 0.37 ms, max diff 1 level (rounding).
+- Result, old vs new alternated twice: Low latency 15.3/17.0 → 19.0/18.4 fps, Smooth
+  24.0/26.0 → 28.6/27.2 fps, latency ~90 → ~80 ms. More than the 5 ms saved: the numpy code held
+  the GIL and stalled the other pipeline threads; OpenCV releases it.
+- **Quality**: paste-back warps the face with `INTER_CUBIC` (0.18 vs 0.17 ms; Lanczos 3 ms, not
+  worth it). **Sharpen** slider (default 30 %): unsharp mask on the 256 px swapped face, sigma 1
+  px, ~0.15 ms; brings back eyes / teeth / skin detail the swap models soften. GPEN stays the
+  heavy option (D36).
+- **Combine** (default on): photos in the gallery whose ArcFace cosine to the selected one is
+  ≥ 0.5 count as the same person and the swap uses their normalized mean embedding (FaceFusion
+  averages several source photos the same way). One photo carries its angle, light and
+  expression; the mean is closer to the person. 0.5 is high on purpose (same person ~0.5-0.8,
+  different people usually < 0.3), so look-alikes are not merged. The label shows "+ N more of
+  this person"; unticked, each photo is used alone.
+- **Rejected: CoreML `SpecializationStrategy=FastPrediction`.** Alone the model got faster (ANE
+  66 → 56 ms, GPU 41 → 39 ms, same output), but in the full pipeline every A/B pair lost 2-2.5
+  fps in both modes (detector, masks and swap share the GPU / Neural Engine). `coreml_options()`
+  is now the single place for CoreML options; load-time hints are excluded from the CoreML
+  cache key, so trying one never recompiles the models.
+- Not done: `AllowLowPrecisionAccumulationOnGPU` (~5 %, but pixels differ by up to 17 levels).
+
+## D60. Keep my eyes, a one-time "add light" hint; Poisson blend rejected (2026-12-04, M16)
+User asked what modern analogs do (FaceFusion 3.9, Deep-Live-Cam 2.7, VisoMaster) and picked:
+- **Keep my eyes** (Deep-Live-Cam has an eyes mask): the camera's own eyes, lids and lashes stay
+  (own gaze and blinks). 2d106det indices checked on 6 faces against the detector's eye points:
+  33-42 = eye on the image's left, 87-96 = on the right. Per eye a soft ellipse along the eye axis
+  (1.35x the corner-to-corner width, height ≥ 0.6x the width or 1.8x the open eye), feathered
+  15 % of the width; cut out of the blend mask like the mouth (D29). Off by default.
+- **"Add light" hint**: the user's screenshot showed Camera = Process = 16.9 fps: in a dim room
+  macOS slows the built-in camera (longer exposure), the swap was not the limit.
+  `SlowCameraWatch` (core, no Qt) fires once when the camera stays < 22 fps for 8 s while its
+  format promised ≥ 25. The window shows a thin amber bar above the video, hidden after 30 s;
+  its ✕ sets `low_light_hint_closed` and it is never shown again (the user asked: show once, no
+  nagging).
+- **Poisson blend rejected**: `cv2.seamlessClone` on a real HyperSwap result looked the same as
+  our soft mask + Match color (no visible seam either way) and costs 7.4 ms per 330 px face vs
+  0.6 ms.
+- Not for live video on this Mac: RIFE frame interpolation (adds at least a frame of delay, heavy),
+  FaceFusion's pixel boost (4+ model runs per face), LivePortrait expression restore, TensorRT.
+
+## D61. AlphaFace and FaceFusion's identity "weight": measured, not kept (2026-12-04, M16)
+User asked to download and try what newer tools use (download confirmed: file, source, size,
+license). Metric: 6 faces of the sample photo, each swapped onto each other (30 swaps); likeness =
+ArcFace cosine of the pasted result to the source photo, plus how much it still looks like the
+target.
+- **AlphaFace 256** (FaceFusion 3.9 model set, 2026, non-commercial; `alphaface_256.onnx` 556 MB
+  from huggingface.co/facefusion/models-3.9.0, SHA256 efcca3ff… = Hugging Face's LFS hash, CRC32
+  e73fddf3 = FaceFusion's .hash). Pre/post-processing from FaceFusion's face_swapper: RGB [0, 1]
+  in and out; raw or normalized ArcFace source gives the same result. Likeness 0.694 vs
+  HyperSwap 1a 0.697 (same within noise). Speed: CoreML takes 664 of 665 nodes, yet generate is
+  258 ms on the GPU and 1370 ms on the Neural Engine (HyperSwap: 39 / 54 ms); an FP16 copy runs
+  211 ms but its output is broken (up to 181 levels off). ~4 fps: not usable live → removed from
+  the code; the downloaded file can be deleted by the user.
+- **Identity weight** (FaceFusion's `face_swapper_weight`: mix the target's own embedding into
+  the source, ±0.35): pushing away from the target lowered "still like the target" 0.21 → 0.08
+  but did not raise the likeness to the source (0.697 → 0.689). Only "less of me", not "more of
+  them" → no slider.
+- HyperSwap 1a stays the default and best real-time model on Apple Silicon.

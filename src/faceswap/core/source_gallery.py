@@ -6,11 +6,17 @@ photo was loaded), so switching faces is just a reference change in the pipeline
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
+
+import numpy as np
 
 from faceswap.core.source_faces import SourceFace
 
 HOTKEY_SLOTS = 9  # keys 1-9 select the first nine faces
+# ArcFace cosine similarity from which two photos count as the same person (D59). Photos of one
+# person score ~0.5-0.8, different people usually < 0.3; kept high so look-alikes don't merge.
+SAME_PERSON = 0.5
 
 
 def _key(path: Path) -> Path:
@@ -76,6 +82,31 @@ class SourceGallery:
             elif index < self._selected or self._selected >= len(self._items):
                 self._selected -= 1
         return removed
+
+    def same_person(self, index: int) -> list[int]:
+        """Indices of the photos of the same person as photo `index` (itself included)."""
+        if not 0 <= index < len(self._items):
+            return []
+        ref = self._items[index].embedding
+        return [
+            i
+            for i, s in enumerate(self._items)
+            if i == index or float(np.dot(ref, s.embedding)) >= SAME_PERSON
+        ]
+
+    def identity(self, *, combine: bool = True) -> SourceFace | None:
+        """The selected face for the swap. With `combine`, its embedding is the average over all
+        photos of the same person: one photo carries its angle, light and expression, the
+        average is closer to the person (as FaceFusion does with several source photos)."""
+        source = self.selected
+        if source is None or self._selected is None or not combine:
+            return source
+        group = self.same_person(self._selected)
+        if len(group) < 2:
+            return source
+        mean = np.mean([self._items[i].embedding for i in group], axis=0)
+        embedding = (mean / max(float(np.linalg.norm(mean)), 1e-12)).astype(np.float32)
+        return dataclasses.replace(source, embedding=embedding)
 
     def paths(self) -> list[str]:
         return [str(s.path) for s in self._items]

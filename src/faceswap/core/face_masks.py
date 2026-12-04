@@ -33,7 +33,7 @@ import numpy as np
 from faceswap.core.coreml_cache import with_model_cache
 from faceswap.core.errors import ModelLoadError
 from faceswap.core.models import LazyModel, require_files
-from faceswap.core.ort_options import session_options
+from faceswap.core.ort_options import coreml_options, session_options
 from faceswap.core.swapper import FloatArray, Frame, Provider
 
 logger = logging.getLogger(__name__)
@@ -137,7 +137,7 @@ class FaceParser:
 
 def _providers(compute_units: str) -> list[Provider]:
     return [
-        ("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": compute_units}),
+        ("CoreMLExecutionProvider", coreml_options(compute_units)),
         "CPUExecutionProvider",
     ]
 

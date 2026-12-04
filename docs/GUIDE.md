@@ -45,6 +45,9 @@ Settings are saved automatically and restored on the next start.
 ### Faces
 - **Add faces…**: one or more photos, each with one clear, frontal, well-lit face. A sharp photo
   matters more than its size.
+- **Combine** (on by default): add 3-5 photos of the same person with different angles and
+  light; the app combines them into one, more accurate face (the label shows "+ N more of this
+  person"). Untick it to use each photo on its own.
 - Switch faces by clicking a thumbnail or pressing **1-9**.
 - **0** toggles **Original / Swapped**: your real face or the selected one, instantly.
 
@@ -60,7 +63,9 @@ Settings are saved automatically and restored on the next start.
 | **Mask: Face shape (AI)** | Finds skin, eyes, nose, lips pixel by pixel | Hair over the forehead, ears; −1-3 fps |
 | **Hands in front** | Hands, a cup or a microphone in front of the face stay visible | When you gesture near the face |
 | **Match color** | The new face takes your camera's brightness and white balance | Almost always: no seam at the neck; free |
+| **Keep my eyes** | Shows your real eyes (lids, lashes): your own gaze and blinks | When the photo's eyes look "stuck"; best with similar eye shapes |
 | **Keep my mouth** | Shows your real mouth. **Size** = how much around the lips, **Edge** = softness | Natural speech and teeth |
+| **Sharpen** | Brings back fine detail (eyes, lashes, teeth, skin) the swap model softens; free | 20-40 % for calls; too high looks crisp / noisy |
 | **Enhance** (GPEN / GFPGAN) | Re-renders the face sharper. **Strength** = how much is blended in | Recordings; GPEN ≈ −40 % fps, GFPGAN ≈ −70 % |
 | **Overlay**, **Show faces** | FPS, delay and face boxes in the preview only | Checking speed; never sent to calls |
 

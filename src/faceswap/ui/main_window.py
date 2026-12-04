@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -56,6 +57,7 @@ from faceswap.core.ai_voice import (
     LoadProgress,
     install_voice_files,
 )
+from faceswap.core.camera_watch import SlowCameraWatch
 from faceswap.core.cameras import CameraDevice, list_cameras
 from faceswap.core.capture import CaptureFormat
 from faceswap.core.detector import Detector
@@ -130,6 +132,7 @@ logger = logging.getLogger(__name__)
 MOUTH_SIZE_RANGE = (100, 250)  # % of the lip contour (core.mouth_mask.SIZE_RANGE)
 MOUTH_BLUR_RANGE = (0, 50)  # % of the mouth width (core.mouth_mask.FEATHER_RANGE)
 ENHANCE_STRENGTH_RANGE = (0, 100)  # % of the enhanced face blended in
+SHARPEN_RANGE = (0, 100)  # % unsharp amount on the swapped face
 
 
 HELP_TEXT = """Keyboard shortcuts (click the video first if a text field has focus):
@@ -232,6 +235,7 @@ class FrameSink(Protocol):
 
 ADD_VOICE = "__add_voice__"  # pseudo items of the Effect combo (M15)
 AI_READY_SHOWN_S = 8.0  # how long "AI voice ready" stays in the voice row
+LIGHT_HINT_SHOWN_S = 30  # the "add light" hint hides itself after this (unless closed earlier)
 AI_LATE_SHOWN_S = 3.0  # "can't keep up" stays this long after the last gap in the AI voice
 READY_COLOR = "#5cc878"
 GET_FREE_VOICE = "__free_voice__"
@@ -458,6 +462,14 @@ class MainWindow(QMainWindow):
         self.remove_face_button = QPushButton("Remove")
         self.remove_face_button.setToolTip("Remove the selected face from the gallery (Delete)")
         self.remove_face_button.clicked.connect(self._on_remove_clicked)
+        self.combine_checkbox = QCheckBox("Combine")
+        self.combine_checkbox.setToolTip(
+            "Several photos of the same person in the gallery are combined into one, more "
+            "accurate face (better likeness than any single photo). Add 3-5 photos with "
+            "different angles and light. Off: each photo on its own."
+        )
+        self.combine_checkbox.setChecked(config.combine_same_person)
+        self.combine_checkbox.toggled.connect(self._on_combine_toggled)
         self.gallery_widget = SourceGalleryWidget()
         self.gallery_widget.face_selected.connect(self.select_source)
         self.gallery_widget.remove_requested.connect(self.remove_source)
@@ -473,6 +485,25 @@ class MainWindow(QMainWindow):
         self.help_button.setToolTip("Keyboard shortcuts and tips")
         self.help_button.clicked.connect(self.show_help)
         self.accent_line = GlowLine()
+        # "Add light" hint (D60): shown once when the camera itself is slow; ✕ = never again.
+        self._camera_watch = SlowCameraWatch()
+        self.light_hint = QFrame()
+        self.light_hint.setObjectName("lightHint")
+        self.light_hint.setStyleSheet(
+            f"#lightHint {{ border: 1px solid {WARN_COLOR.name()}; border-radius: 6px; }}"
+        )
+        hint_row = QHBoxLayout(self.light_hint)
+        hint_row.setContentsMargins(10, 4, 4, 4)
+        self.light_hint_label = QLabel()
+        self.light_hint_label.setWordWrap(True)
+        hint_close = QToolButton()
+        hint_close.setText("✕")
+        hint_close.setAutoRaise(True)
+        hint_close.setToolTip("Close; this hint won't be shown again")
+        hint_close.clicked.connect(self._close_light_hint)
+        hint_row.addWidget(self.light_hint_label, stretch=1)
+        hint_row.addWidget(hint_close)
+        self.light_hint.hide()
         self._build_appearance_menu()
         self._build_help_menu()
         self._restyle()
@@ -525,6 +556,20 @@ class MainWindow(QMainWindow):
         )
         self.mouth_checkbox.setChecked(config.mouth_mask)
         self.mouth_checkbox.toggled.connect(self._on_mouth_toggled)
+        self.eyes_checkbox = QCheckBox("Keep my eyes")
+        self.eyes_checkbox.setToolTip(
+            "Show your real eyes (with lids and lashes) over the swapped face: your own gaze and "
+            "blinks. Free. Looks best when the eye shape of the face photo is close to yours."
+        )
+        self.eyes_checkbox.setChecked(config.eyes_mask)
+        self.eyes_checkbox.toggled.connect(self._on_eyes_toggled)
+        self.sharpen_slider, self.sharpen_value = self._make_slider(
+            SHARPEN_RANGE,
+            config.sharpen,
+            "Sharpens the swapped face (eyes, lashes, teeth, skin). The swap models give a "
+            "slightly soft face; ~0.2 ms, no FPS cost. Too high looks crisp / noisy.",
+        )
+        self.sharpen_slider.valueChanged.connect(self._on_sharpen_changed)
         self.mouth_size_slider, self.mouth_size_value = self._make_slider(
             MOUTH_SIZE_RANGE, config.mouth_mask_size, "Mouth area, % of the lips (100 = lips only)"
         )
@@ -661,6 +706,7 @@ class MainWindow(QMainWindow):
         gallery_buttons = QVBoxLayout()
         gallery_buttons.addWidget(self.load_face_button)
         gallery_buttons.addWidget(self.remove_face_button)
+        gallery_buttons.addWidget(self.combine_checkbox)
         gallery_row.addLayout(gallery_buttons)
         gallery_row.addWidget(self.gallery_widget, stretch=1)
         gallery_row.addWidget(self.swap_button)
@@ -685,7 +731,11 @@ class MainWindow(QMainWindow):
         mouth_row.addWidget(QLabel("Strength:"))
         mouth_row.addWidget(self.enhance_slider)
         mouth_row.addWidget(self.enhance_value)
+        mouth_row.addWidget(QLabel("Sharpen:"))
+        mouth_row.addWidget(self.sharpen_slider)
+        mouth_row.addWidget(self.sharpen_value)
         mouth_row.addStretch(1)
+        mouth_row.addWidget(self.eyes_checkbox)
         mouth_row.addWidget(self.mouth_checkbox)
         mouth_row.addWidget(QLabel("Size:"))
         mouth_row.addWidget(self.mouth_size_slider)
@@ -727,6 +777,7 @@ class MainWindow(QMainWindow):
         root.addLayout(voice_row)
         root.addLayout(voice_row2)
         root.addWidget(self.accent_line)
+        root.addWidget(self.light_hint)
         root.addWidget(self.video, stretch=1)
         central = QWidget()
         central.setLayout(root)
@@ -997,6 +1048,12 @@ class MainWindow(QMainWindow):
         self.config.occlusion_mask = checked
         self._mask_settings_changed()
 
+    def _on_sharpen_changed(self, value: int) -> None:
+        self.config.sharpen = value
+        self.sharpen_value.setText(f"{value}%")
+        if self._session is not None:
+            self._session.update_settings(self._pipeline_settings())
+
     def _on_color_toggled(self, checked: bool) -> None:
         self.config.color_match = checked
         self._mask_settings_changed()
@@ -1046,6 +1103,10 @@ class MainWindow(QMainWindow):
 
     def _on_mouth_toggled(self, checked: bool) -> None:
         self.config.mouth_mask = checked
+        self._mouth_settings_changed()
+
+    def _on_eyes_toggled(self, checked: bool) -> None:
+        self.config.eyes_mask = checked
         self._mouth_settings_changed()
 
     def _on_mouth_size_changed(self, value: int) -> None:
@@ -1147,6 +1208,7 @@ class MainWindow(QMainWindow):
         self._measure_cancel.set()  # the camera needs the GPU; measure again when stopped
         self._session_id += 1
         sid = self._session_id
+        self._camera_watch = SlowCameraWatch()
         bridge = self.bridge
         self._session = self._session_factory(
             self.config.camera_index,
@@ -1965,6 +2027,7 @@ class MainWindow(QMainWindow):
             return
         self._display_fps.tick()
         self._show_result_status(result.status)
+        self._check_camera_speed()
         self.video.set_faces(result.faces if self.boxes_checkbox.isChecked() else ())
         if self.overlay_checkbox.isChecked():
             latency_ms = (time.perf_counter_ns() - result.t_capture_ns) / 1e6
@@ -1978,6 +2041,25 @@ class MainWindow(QMainWindow):
         self.video.set_frame(result.image)  # triggers the repaint
 
     # ------------------------------------------------------------------ misc
+
+    def _check_camera_speed(self) -> None:
+        if self.config.low_light_hint_closed or self._session is None:
+            return
+        stats = self._session.stats()
+        promised = stats.capture_format.fps if stats.capture_format is not None else 0.0
+        if self._camera_watch.update(stats.capture_fps, promised, time.monotonic()):
+            self.light_hint_label.setText(
+                f"<b style='color:{WARN_COLOR.name()}'>The camera gives only "
+                f"{stats.capture_fps:.0f} fps</b>, so the picture can't be smoother than that. "
+                "Usually the room is too dark: macOS slows the camera down to expose longer. "
+                "Add light on your face (a lamp or a window in front of you) for up to 30 fps."
+            )
+            self.light_hint.show()
+            QTimer.singleShot(LIGHT_HINT_SHOWN_S * 1000, self, self.light_hint.hide)
+
+    def _close_light_hint(self) -> None:
+        self.light_hint.hide()
+        self.config.low_light_hint_closed = True
 
     def _show_result_status(self, status: str) -> None:
         """Pipeline notes ("No face in view", "Loading…") in the status bar, only on change and
@@ -2231,7 +2313,8 @@ class MainWindow(QMainWindow):
 
     @property
     def _source(self) -> SourceFace | None:
-        return self.gallery.selected
+        """What the swap uses: the selected face, averaged over its person's photos (D59)."""
+        return self.gallery.identity(combine=self.config.combine_same_person)
 
     def choose_source(self) -> None:
         start_dir = str(Path(self.config.source_path).parent) if self.config.source_path else ""
@@ -2338,13 +2421,22 @@ class MainWindow(QMainWindow):
         source = self.gallery.selected
         self.gallery_widget.show_sources(self.gallery.items, self.gallery.selected_index)
         self.remove_face_button.setEnabled(source is not None)
-        self.source_label.setText(source.path.name if source else "No face loaded")
+        same = self.gallery.same_person(self.gallery.selected_index or 0) if source else []
+        combined = self.config.combine_same_person and len(same) > 1
+        name = source.path.name if source else "No face loaded"
+        self.source_label.setText(
+            f"{name} + {len(same) - 1} more of this person" if combined else name
+        )
         self.source_label.setToolTip(str(source.path) if source else "")
         if sync_config:
             self.config.source_paths = self.gallery.paths()
             self.config.source_path = str(source.path) if source else ""
         if self._session is not None:
             self._session.update_settings(self._pipeline_settings())
+
+    def _on_combine_toggled(self, checked: bool) -> None:
+        self.config.combine_same_person = checked
+        self._sources_changed(sync_config=False)
 
     def _on_boxes_toggled(self, checked: bool) -> None:
         self.config.show_face_boxes = checked

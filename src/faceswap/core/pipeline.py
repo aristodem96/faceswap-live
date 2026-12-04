@@ -45,6 +45,7 @@ from faceswap.core.color_match import match_color
 from faceswap.core.detector import Detector
 from faceswap.core.enhancer import Enhancer, enhance_face
 from faceswap.core.errors import FaceSwapError
+from faceswap.core.eyes_mask import eyes_mask
 from faceswap.core.face_finder import FaceFinder
 from faceswap.core.face_masks import Masker
 from faceswap.core.frame_slot import LatestSlot, SlotClosedError
@@ -69,6 +70,7 @@ from faceswap.core.swapper import (
     face_mask,
     forehead_limit,
     paste_back,
+    sharpen,
 )
 from faceswap.core.tracker import OneEuroFilter, TrackedFace
 from faceswap.utils.fps import FpsMeter, FrameLimiter, timed
@@ -101,6 +103,7 @@ class PipelineSettings:
     mouth_mask: bool = False
     mouth_size: float = DEFAULT_SIZE
     mouth_feather: float = DEFAULT_FEATHER
+    eyes_mask: bool = False  # keep the real eyes (D60)
     # Face enhancer (M7): None = off; strength = blend of the enhanced face, 0..1.
     enhancer: LazyModel[Enhancer] | None = None
     enhance_strength: float = 0.7
@@ -114,6 +117,7 @@ class PipelineSettings:
     occluder: LazyModel[Masker] | None = None
     parser: LazyModel[Masker] | None = None
     color_match: bool = False
+    sharpen: float = 0.0  # unsharp amount on the swapped face, 0..1 (D59)
 
 
 NO_FACE_STATUS = "No face in view: showing the camera as is"
@@ -121,6 +125,10 @@ NO_FACE_DELAY_S = 0.5
 
 
 def enhance_strength_from_percent(percent: int) -> float:
+    return float(np.clip(percent / 100.0, 0.0, 1.0))
+
+
+def sharpen_from_percent(percent: int) -> float:
     return float(np.clip(percent / 100.0, 0.0, 1.0))
 
 
@@ -154,6 +162,7 @@ def pipeline_settings(
         mouth_mask=config.mouth_mask,
         mouth_size=mouth_size_from_percent(config.mouth_mask_size),
         mouth_feather=mouth_feather_from_percent(config.mouth_mask_blur),
+        eyes_mask=config.eyes_mask,
         enhancer=enhancer,
         enhance_strength=enhance_strength_from_percent(config.enhance_strength),
         enhance_parallel=enhance_parallel,
@@ -161,6 +170,7 @@ def pipeline_settings(
         occluder=occluder if config.occlusion_mask else None,
         parser=parser if mask_shape == "parsing" else None,
         color_match=config.color_match,
+        sharpen=sharpen_from_percent(config.sharpen),
     )
 
 
@@ -181,6 +191,7 @@ class FaceCrop:
     matrix: Matrix  # frame → crop
     shape: FloatArray | None  # outline mask in crop space; None = the oval
     mouth: FloatArray | None = None  # mouth mask, cut out of the final blend mask
+    eyes: FloatArray | None = None  # eyes mask, cut out too (D60)
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +209,7 @@ class SwapJob:
     occluder: Masker | None = None  # ready models only
     parser: Masker | None = None
     color_match: bool = False
+    sharpen: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +253,8 @@ def blend_mask(
         mask = np.minimum(mask, occlusion)
     if face_crop.mouth is not None:
         mask = cut_out(mask, face_crop.mouth)
+    if face_crop.eyes is not None:
+        mask = cut_out(mask, face_crop.eyes)
     return mask
 
 
@@ -435,6 +449,7 @@ class Pipeline:
                     occluder,
                     parser,
                     settings.color_match,
+                    settings.sharpen,
                 )
                 if self._pool is not None and self._pool.is_running:
                     self._pool.submit(job)
@@ -500,6 +515,7 @@ class Pipeline:
                     if occlusion is not None:
                         region = np.minimum(region, occlusion)
                     face = match_color(face, fc.crop, region)
+                face = sharpen(face, job.sharpen)
                 mask = blend_mask(fc, size, occlusion, parsed)
                 paste_back(image, face, fc.matrix, mask)
                 masks.append(mask)
@@ -524,14 +540,14 @@ class Pipeline:
         settings: PipelineSettings,
         timings: dict[str, float],
     ) -> tuple[FaceCrop, ...]:
-        """Aligned crop, matrix, outline and mouth mask per face.
+        """Aligned crop, matrix, outline, mouth and eyes masks per face.
 
         Outline from landmarks ("outline"; the oval until the landmarks model is ready); None =
         oval (or the parsed regions, added by the swap worker). Landmarks run only when the
         outline or the mouth needs them.
         """
         points: list[NDArray[np.float32] | None] = [None] * len(faces)
-        if settings.mask_shape == "outline" or settings.mouth_mask:
+        if settings.mask_shape == "outline" or settings.mouth_mask or settings.eyes_mask:
             points = self._landmarks(frame, faces, settings.smooth_landmarks, timings)
         size = swapper.crop_size
         crops = []
@@ -551,7 +567,10 @@ class Pipeline:
                         size=settings.mouth_size,
                         feather=settings.mouth_feather,
                     )
-                crops.append(FaceCrop(crop, matrix, shape, mouth))
+                eyes = (
+                    eyes_mask(pts, matrix, size) if pts is not None and settings.eyes_mask else None
+                )
+                crops.append(FaceCrop(crop, matrix, shape, mouth, eyes))
         return tuple(crops)
 
     def _landmarks(

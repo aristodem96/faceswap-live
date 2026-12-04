@@ -192,3 +192,15 @@ def test_real_hyperswap_changes_identity(sample_path: Path) -> None:
     after = float(embedder.embed(out, target.kps) @ source.embedding)
     assert before < 0.3 < 0.5 < after, (before, after)
     assert swapper.crop_size == 256
+
+
+def test_sharpen_adds_detail_and_zero_is_a_no_op() -> None:
+    from faceswap.core.swapper import sharpen
+
+    face = np.full((256, 256, 3), 100, np.uint8)
+    face[:, 128:] = 160  # an edge
+    assert sharpen(face, 0.0) is face
+    out = sharpen(face, 0.5)
+    assert out.dtype == np.uint8 and out.shape == face.shape
+    assert out[0, 127, 0] < 100 < 160 < out[0, 128, 0]  # overshoot on both sides of the edge
+    assert out[0, 10, 0] == 100 and out[0, 250, 0] == 160  # flat areas unchanged

@@ -144,6 +144,17 @@ Target: ≥25 FPS at 720p without enhancement (M3 Pro).
 - [x] Fixes after real calls: voice import in a child process (D57), Similarity keeps consonants
   (RVC protect), onnxruntime pools don't spin + "can't keep up" warning (D58)
 
+## M16 — Real-time picture: speed and quality
+- [x] Color match and paste-back in OpenCV (4.1 → 0.55 ms, 1.7 → 0.37 ms per face): +12-16 % fps (D59)
+- [x] Cubic paste-back + "Sharpen" slider (unsharp mask, ~0.15 ms) (D59)
+- [x] "Combine": photos of the same person averaged into one identity (D59)
+- [x] Tried and rejected: CoreML FastPrediction (−2 fps in the full pipeline) (D59)
+- [x] "Keep my eyes" (eyes mask from the 106 landmarks) (D60)
+- [x] One-time "add light" hint when the camera itself is slow (D60)
+- [x] Tried and rejected: Poisson blend (no visible gain, 7.4 ms per face) (D60)
+- [x] Scouted and measured: AlphaFace 256 (same likeness, 6x slower) and identity weight (no gain) (D61)
+- [x] Visual check by the user: Sharpen 0 vs 30 %, Combine with 3-5 photos, Keep my eyes
+
 ## Known issues
 - `opencv-python` (full) is used, not headless: insightface 2.1 depends on it (D9).
 - Environment baseline (2026-12-03): Python 3.11.8, numpy 2.4.6, opencv 5.1.0, onnxruntime 1.32.0,
