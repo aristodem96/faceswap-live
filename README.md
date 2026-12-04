@@ -1,14 +1,24 @@
 # FaceSwap Live
 
-Real-time face swap for the MacBook webcam (Apple Silicon). Replaces your face in the live camera
-feed with a face from a photo and shows the result in a preview window, sends it to a virtual
-camera (FaceTime, Zoom, Google Meet, Discord… via OBS Virtual Camera) and records it to an mp4
-file with microphone sound.
+Real-time face swap and voice changer for the MacBook webcam (Apple Silicon). Replaces your face
+in the live camera feed with a face from a photo and shows the result in a preview window, sends
+it to a virtual camera (FaceTime, Zoom, Google Meet, Discord… via OBS Virtual Camera) and records
+it to an mp4 file with microphone sound.
+
+- **Face swap** at 17-28 fps (M3 Pro, by mode): inswapper / HyperSwap on the Neural Engine, face
+  enhancer, occlusion and mouth masks, color match.
+- **Voice changer for calls** through a virtual microphone (BlackHole): instant pitch / timbre, or
+  an **AI voice** (RVC v2 on onnxruntime) with lips kept in sync with the delayed voice.
+- **Ready-made app**: a double-clickable `.app` / `.dmg`; models are downloaded on first start,
+  after your confirmation.
+
+**How to use it: [user guide](docs/GUIDE.md)** (every function, calls, voices, recipes, problems).
 
 ## ⚠️ Responsible use
-- Use **only your own face** or faces of people who have given **explicit consent**.
-- Do not use this software to impersonate, deceive, harass or defraud anyone. Tell the people you
-  talk to when you are using a swapped face.
+- Use **only your own face and voice**, or faces and voices of people who have given **explicit
+  consent** (or fictional / synthetic voices you are allowed to use).
+- Do not use this software to impersonate, deceive, harass or defraud anyone, and never to pose
+  as a real public figure. Tell the people you talk to when you are using a swapped face or voice.
 - The models are released for **non-commercial research use only** (insightface `buffalo_l`,
   `inswapper_128`, GPEN, HyperSwap); GFPGAN is Apache-2.0 with NVIDIA-licensed parts, XSeg is
   GPL-3.0, BiSeNet MIT. Check each license before use. This repository does not contain any models.
@@ -24,7 +34,7 @@ file with microphone sound.
 
 ## Install on another Mac (ready-made app)
 1. Build the app once on the development Mac: `uv run python scripts/build_app.py` →
-   `dist/FaceSwap-Live-<version>.dmg` (~160 MB).
+   `dist/FaceSwap-Live-<version>.dmg` (~380 MB).
 2. Copy the .dmg to the other Mac (AirDrop, USB stick…), open it and drag **FaceSwap Live** to
    **Applications**.
 3. First open: the app is not notarized by Apple (that needs a paid Developer ID), so macOS
@@ -188,3 +198,10 @@ uv run python scripts/benchmark.py --seconds 20     # FPS / latency on a synthet
 ```
 Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · Decisions:
 [docs/DECISIONS.md](docs/DECISIONS.md) · Plan: [docs/PLAN.md](docs/PLAN.md)
+
+## License
+FaceSwap Live is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE): free for
+personal, research, hobby and other noncommercial use; commercial use is not allowed.
+Vendored code keeps its own license: `src/faceswap/third_party/rvc` is MIT
+([LICENSE](src/faceswap/third_party/rvc/LICENSE), RVC-Project). The models are not part of this
+repository and have their own licenses (see Responsible use above).

@@ -1,8 +1,10 @@
 [project]
 name = "faceswap-live"
 version = "0.1.0"
-description = "Real-time webcam face swap for macOS on Apple Silicon"
+description = "Real-time webcam face swap and AI voice changer for calls on macOS (Apple Silicon)"
 readme = "README.md"
+license = "PolyForm-Noncommercial-1.0.0 AND MIT"
+license-files = ["LICENSE", "src/faceswap/third_party/rvc/LICENSE"]
 requires-python = ">=3.11,<3.12"
 dependencies = [
     "av>=18.1.1",
